@@ -180,10 +180,15 @@ with tempfile.TemporaryDirectory(prefix='rust-import-test-') as directory:
     # Declared type order lets the importer skip blocks. Every split must give the graph a
     # full scan gives, including blocks shared by two types.
     ordered = root / 'ordered.osm.pbf'
-    for size in range(1, 9):
+    layouts = [sorted_blocks(blocks, size) for size in range(1, 9)]
+    # Empty blocks are valid anywhere and say nothing about which types have started. A run
+    # longer than the rest of the file makes the search start inside it at every position.
+    layouts.extend(layout[:at] + [[]] * (len(layout) + 1) + layout[at:]
+                   for layout in layouts[1:8:3] for at in range(len(layout) + 1))
+    for layout in layouts:
         graphs = []
         for declared in [False, True]:
-            ordered.write_bytes(pbf_file(strings, sorted_blocks(blocks, size), declared))
+            ordered.write_bytes(pbf_file(strings, layout, declared))
             result = build(ordered, root / 'ordered.json')
             assert result.returncode == 0, result.stderr
             graphs.append(json.loads((root / 'ordered.json').read_text()))

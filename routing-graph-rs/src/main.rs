@@ -399,21 +399,32 @@ fn sections(input: &Path, pool: &rayon::ThreadPool) -> Result<Sections> {
             .any(|feature| feature == "Sort.Type_then_ID");
     }
     if result.sorted {
-        // First blob whose block matches, given that all later ones match too.
+        // First blob whose block matches, given that all later non-empty ones match too. An empty
+        // block says nothing about which types have started, so judge by the next one that does.
         let mut first = |mut low: usize, matches: fn(Kinds) -> bool| -> Result<usize> {
             let mut high = blobs.len();
+            let mut found = high;
             while low < high {
                 let middle = low + (high - low) / 2;
-                let block = reader
-                    .blob_from_offset(blobs[middle])?
-                    .to_primitiveblock()?;
-                if matches(Kinds::of(&block)) {
-                    high = middle;
-                } else {
-                    low = middle + 1;
+                let mut probe = middle;
+                let kinds = loop {
+                    if probe == high {
+                        break None;
+                    }
+                    let block = reader.blob_from_offset(blobs[probe])?.to_primitiveblock()?;
+                    let kinds = Kinds::of(&block);
+                    if kinds.nodes || kinds.ways || kinds.relations {
+                        break Some(kinds);
+                    }
+                    probe += 1;
+                };
+                match kinds {
+                    Some(kinds) if !matches(kinds) => low = probe + 1,
+                    Some(_) => (high, found) = (middle, probe),
+                    None => high = middle,
                 }
             }
-            Ok(low)
+            Ok(found)
         };
         let ways = first(0, |kinds| kinds.ways || kinds.relations)?;
         let relations = first(ways, |kinds| kinds.relations)?;
