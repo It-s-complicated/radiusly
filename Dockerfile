@@ -8,7 +8,7 @@ RUN touch src/main.rs && cargo build --locked --release
 
 FROM debian:bookworm-slim AS graph
 
-ARG OSM_DATE=260901
+ARG OSM_DATE=261201
 ENV OSM_DATE=$OSM_DATE
 
 WORKDIR /src
