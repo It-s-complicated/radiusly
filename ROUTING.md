@@ -19,7 +19,7 @@ The Geofabrik Brandenburg extract includes Berlin. Bounds are **west, south, eas
 
 The graph contains coordinates, physical OSM segments, allowed directions, stations and source/policy hashes. The builder rejects input/output aliases and empty region names. Before publication it checks the router's coordinate and segment limits (latitude within ±85°, segments at most 20 km); invalid data fails the build without replacing the prior graph. Each build uses an exclusively created sibling temporary file, so concurrent builds safely publish complete files; the last rename wins. Failed writes or renames clean up their temporary file. The build replaces the output atomically. Restart the server after replacing a graph. Keep the prior file for rollback. PBF and compiled graph files are ignored by git. Source data: © OpenStreetMap contributors, [ODbL](https://www.openstreetmap.org/copyright); [Geofabrik source](https://download.geofabrik.de/europe/germany/brandenburg.html).
 
-Building the graph is a one-time job, not part of `pnpm build` or route requests. The production graph container uses the Rust PBF importer. One full scan collects relations and indexes way/node block offsets; subsequent scans seek only to the relevant blocks and iterate only the required element types. Blocks are decoded in parallel batches of at most eight and consumed in file order, preserving graph ordering and routing tie-breaks. During the node pass, workers also parse/filter nodes against the shared immutable dependency set; only retained node records and station positions are merged serially. Mixed-type blocks remain supported, and every node block is scanned so standalone stations are retained. Coordinates are stored only for referenced nodes, plus station positions. Decoding defaults to the available CPU count capped at eight; set `RAYON_NUM_THREADS` to a positive count to override it. More than eight threads cannot increase a batch's concurrency. The Python PBF/XML importer remains available for comparison or XML fixtures:
+Building the graph is a one-time job, not part of `pnpm build` or route requests. The production graph container uses the Rust PBF importer. It walks the blob headers, then reads relations, ways and nodes in three parallel passes. Files that declare `Sort.Type_then_ID`, as Geofabrik's do, need only a few probe blocks to find where each type starts; other files get a full scan first. A file that breaks its declared order is rejected rather than losing elements. Workers parse and filter their own blocks, and results are merged in file order, preserving graph ordering and routing tie-breaks. Referenced node IDs are sorted once and all node data is stored by position in that list, so building the graph needs no hash lookups per node. Mixed-type blocks remain supported, and every node block is scanned so standalone stations are retained. Decoding defaults to the available CPU count capped at eight, one block per worker; set `RAYON_NUM_THREADS` to a positive count to override it. The Python PBF/XML importer remains available for comparison or XML fixtures:
 
 ```bash
 python -m venv .venv-routing
@@ -106,6 +106,24 @@ python3 scripts/benchmark-rust-import.py data/routing/brandenburg.osm.pbf \
 
 The benchmark refuses an existing report path, writes only temporary graph artifacts, records per-process CPU/RSS using Linux `wait4`, and fails on graph or CLI-summary differences (other than the policy version). `RAYON_NUM_THREADS` controls both variants. The raw report keeps warm-ups separate from measured samples.
 
+### Sorted-section importer (2026-12-25)
+
+Profiling the previous importer showed 1.7 s decompressing the whole file only to find relations, 2.1 s parsing ways serially, 1.4 s in the node pass, which waited after every eight blobs, and 1.2 s building the graph through hash maps. The importer now locates each element type by probing sorted files, parses ways on the workers, has no batch barrier, indexes nodes by their rank among the sorted IDs, and hashes the source while importing.
+
+Same machine as the previous section (Ryzen 5 PRO 5650G), Rust 1.98.0, Geofabrik `brandenburg-261201.osm.pbf` (298,100,158 bytes; SHA-256 `c1c2c99bc2457c63e1a29381d8fd738cce1addd950448f21abb69a07ed302e24`). One warm-up and five measured runs each in alternating order, eight workers, warm cache, output on tmpfs.
+
+| Metric (median of 5 runs) | Before (`3c81048`) | Sorted sections | Change                      |
+| ------------------------- | ------------------ | --------------- | --------------------------- |
+| Wall time                 | 6.958 s            | 1.787 s         | **−74.32% (3.89× speedup)** |
+| CPU time                  | 19.483 s           | 9.657 s         | −50.43%                     |
+| Peak RSS                  | 611.234 MiB        | 343.242 MiB     | −43.84%                     |
+
+With four threads, medians of three runs were 7.882 s before and 2.294 s after. These results do not establish performance on the production J4105 or a cold physical disk.
+
+Outputs matched byte-for-byte after normalizing `dataVersion`'s policy suffix, and also matched the Python importer: 2,024,042 nodes, 2,221,676 segments, 525 stations, zero incomplete ways, 116,908,985 bytes. Raw samples: [`benchmarks/rust-import-2026-12-25.json`](benchmarks/rust-import-2026-12-25.json).
+
+Most of the remaining time is `osmpbf` decoding fields the importer ignores. A throwaway build with a hand-written parser took 1.27 s where this importer took 1.93 s (before source hashing ran concurrently). It was not kept: the gain does not justify maintaining a parser for a one-time job. Switching `flate2` to `zlib-rs` alone made no difference.
+
 ## Run and deploy
 
 ```bash
@@ -157,6 +175,6 @@ python3 scripts/test-benchmark-rust-import.py
 pnpm routing:benchmark
 ```
 
-`test-rust-import.py` reuses the Python fixture through PBF ingestion and checks graph parity, same-file/symlink/hard-link rejection, empty regions, coordinate and segment limits, preservation of the prior graph on failure, temporary-file cleanup and concurrent CLI publication. A controlled multi-blob PBF additionally checks mixed-type blocks, regular and dense nodes, standalone stations, missing references, unknown blob types, corrupt input and identical output with 1, 2, 8 and 16 decoding threads, including non-sorted node/way IDs and station ordering across batch boundaries. `test-benchmark-rust-import.py` checks policy-only hash normalization, rejection of differing CLI summaries and preservation of existing reports.
+`test-rust-import.py` reuses the Python fixture through PBF ingestion and checks graph parity, same-file/symlink/hard-link rejection, empty regions, coordinate and segment limits, preservation of the prior graph on failure, temporary-file cleanup and concurrent CLI publication. A controlled multi-blob PBF additionally checks mixed-type blocks, regular and dense nodes, standalone stations, missing references, unknown blob types, corrupt input and identical output with 1, 2, 8 and 16 decoding threads, including non-sorted node/way IDs and station ordering across block boundaries. Files declaring sorted elements are checked against a full scan with different block boundaries, including blocks shared by two types, and a false declaration must fail. `test-benchmark-rust-import.py` checks policy-only hash normalization, rejection of differing CLI summaries and preservation of existing reports.
 
 The benchmark loads the real graph once and exercises all five shapes with both searches. It records successful routes and expected quality failures rather than treating every requested loop as guaranteed. `routing.test.ts` checks equal path costs, directionality, disconnected components, partial-edge overlap, required spots and search cancellation. Browser tests check that selecting Dijkstra survives reload and reaches the POST endpoint.
