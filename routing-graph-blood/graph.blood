@@ -98,6 +98,35 @@ fn kinds_at(fd: std.os.Fd, blob: routing_graph.pbf.Blob) -> routing_graph.pbf.Ki
     routing_graph.pbf.Block.parse(d, Map.new())?.kinds(d)?
 }
 
+/// First of `blobs[from..]` holding a relation, or with `relations` false also a way, given that
+/// all later non-empty ones do too. An empty block says nothing about which types have started,
+/// so judge by the next one that does.
+fn first_blob(fd: std.os.Fd, blobs: [routing_graph.pbf.Blob], from: u64, relations: bool) -> u64
+    needs { std.sys.Fs } fails { routing_graph.pbf.Invalid }
+{
+    let lo = from
+    let hi = blobs.len()
+    let found = hi
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let probe = mid
+        let k = kinds_at(fd, blobs[probe])?
+        while !k.nodes && !k.ways && !k.relations && probe + 1 < hi {
+            probe += 1
+            k = kinds_at(fd, blobs[probe])?
+        }
+        if k.relations || (!relations && k.ways) {
+            hi = mid
+            found = probe
+        } else if k.nodes || k.ways {
+            lo = probe + 1
+        } else {
+            hi = mid
+        }
+    }
+    found
+}
+
 /// Splits blobs by content. A sorted file needs only a few probes; any other file needs a full
 /// scan, because nothing outside a compressed block says what it holds.
 fn sections(fd: std.os.Fd, file: routing_graph.pbf.Layout, workers: u64) -> Sections
@@ -107,24 +136,12 @@ fn sections(fd: std.os.Fd, file: routing_graph.pbf.Layout, workers: u64) -> Sect
     let n = blobs.len()
     let s = Sections { nodes: [], ways: [], relations: [] }
     if file.sorted {
-        // First block holding a way or relation, then the first holding a relation.
-        let lo: u64 = 0
-        let hi = n
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2
-            let k = kinds_at(fd, blobs[mid])?
-            if k.ways || k.relations { hi = mid } else { lo = mid + 1 }
-        }
-        let ways = lo
-        hi = n
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2
-            if kinds_at(fd, blobs[mid])?.relations { hi = mid } else { lo = mid + 1 }
-        }
+        let ways = first_blob(fd, blobs, 0, false)?
+        let relations = first_blob(fd, blobs, ways, true)?
         for i in 0..n {
             if i <= ways { s.nodes.push(blobs[i]) }
-            if i >= ways && i <= lo { s.ways.push(blobs[i]) }
-            if i >= lo { s.relations.push(blobs[i]) }
+            if i >= ways && i <= relations { s.ways.push(blobs[i]) }
+            if i >= relations { s.relations.push(blobs[i]) }
         }
         return s
     }
