@@ -1,0 +1,454 @@
+/// Imports an OSM PBF into the walking graph read by src/lib/server/routing/graph.ts.
+namespace routing_graph.graph
+
+const DEGREE: f64 = 0.017453292519943295
+const NO_NODE: u32 = 4_294_967_295u32
+/// Latitude of a referenced node the file doesn't contain; no real node is there.
+const MISSING: i32 = -2_147_483_648i32
+
+@derive(Copy)
+pub struct Bounds { pub original: [f64; 4], buffered: [f64; 4] }
+
+/// West, south, east, north; the import keeps a further 25 km on every side.
+pub fn Bounds.new(original: [f64; 4]) -> Option<Bounds> {
+    let west = original[0]
+    let south = original[1]
+    let east = original[2]
+    let north = original[3]
+    // Every comparison is false for NaN, which therefore fails too.
+    if !(west >= -180.0 && east <= 180.0 && west < east && south >= -80.0 && north <= 80.0 && south < north) {
+        return .None
+    }
+    let dy = 25000.0 / 110000.0
+    let dx = dy / (south.abs().max(north.abs()) * DEGREE).cos()
+    .Some(Bounds { original, buffered: [west - dx, south - dy, east + dx, north + dy] })
+}
+
+fn Bounds.contains(b: Bounds, p: Point) -> bool {
+    p.lon >= b.buffered[0] && p.lon <= b.buffered[2] && p.lat >= b.buffered[1] && p.lat <= b.buffered[3]
+}
+
+@derive(Copy)
+pub struct Point { pub lat: f64, pub lon: f64 }
+
+/// A coordinate in OSM's 1e-7 degree units.
+@derive(Copy, Eq)
+struct Spot { lat: i32, lon: i32 }
+
+fn Spot.point(s: Spot) -> Point { Point { lat: s.lat.to_f64() / 1e7, lon: s.lon.to_f64() / 1e7 } }
+
+fn Spot.valid(s: Spot) -> bool {
+    s.lat >= -900_000_000i32 && s.lat <= 900_000_000i32 && s.lon >= -1_800_000_000i32 && s.lon <= 1_800_000_000i32
+}
+
+/// Bounding box whose center stands for a station way or relation.
+@derive(Copy)
+struct Extent {
+    min_lat: f64 = 1e300
+    max_lat: f64 = -1e300
+    min_lon: f64 = 1e300
+    max_lon: f64 = -1e300
+}
+
+fn Extent.add(mut e: Extent, p: Point) {
+    e.min_lat = e.min_lat.min(p.lat)
+    e.max_lat = e.max_lat.max(p.lat)
+    e.min_lon = e.min_lon.min(p.lon)
+    e.max_lon = e.max_lon.max(p.lon)
+}
+
+fn Extent.center(e: Extent) -> Option<Point> {
+    if e.min_lat > e.max_lat { return .None }
+    .Some(Point { lat: (e.min_lat + e.max_lat) / 2.0, lon: (e.min_lon + e.max_lon) / 2.0 })
+}
+
+@derive(Copy)
+pub struct Edge { pub from: u32, pub to: u32, pub way: i64, pub direction: u8 }
+
+pub struct Graph {
+    pub nodes: Vec<Point>
+    pub edges: Vec<Edge>
+    pub stations: Vec<Point>
+    /// Walkable ways skipped because the file lacks some of their nodes.
+    pub incomplete: u64
+}
+
+// ---------------------------------------------------------------- blob passes
+//
+// Each pass decodes its blobs on up to `workers` threads, one blob per thread at a time, and
+// keeps results in file order, which decides node numbering and so routing tie-breaks.
+
+/// Unwraps per-blob results in file order, or fails with the first error.
+fn collect<T>(move results: Vec<Result<T, routing_graph.pbf.Invalid>>) -> Vec<T> fails { routing_graph.pbf.Invalid } {
+    let out: Vec<T> = Vec.with_capacity(results.len())
+    for result in move results {
+        match move result {
+            .Ok(value) => out.push(value),
+            .Err(e) => fail e,
+        }
+    }
+    out
+}
+
+/// Which blobs each pass must read. A block may mix element types, so ranges can overlap.
+struct Sections { nodes: Vec<routing_graph.pbf.Blob>, ways: Vec<routing_graph.pbf.Blob>, relations: Vec<routing_graph.pbf.Blob> }
+
+fn kinds_at(fd: std.os.Fd, blob: routing_graph.pbf.Blob) -> routing_graph.pbf.Kinds needs { std.sys.Fs } fails { routing_graph.pbf.Invalid } {
+    let d = routing_graph.pbf.load(fd, blob)?
+    routing_graph.pbf.Block.parse(d, Map.new())?.kinds(d)?
+}
+
+/// Splits blobs by content. A sorted file needs only a few probes; any other file needs a full
+/// scan, because nothing outside a compressed block says what it holds.
+fn sections(fd: std.os.Fd, file: routing_graph.pbf.Layout, workers: u64) -> Sections
+    needs { std.sys.Fs, std.tasks.Tasks } fails { routing_graph.pbf.Invalid }
+{
+    let blobs = file.blobs.view_of()
+    let n = blobs.len()
+    let s = Sections { nodes: [], ways: [], relations: [] }
+    if file.sorted {
+        // First block holding a way or relation, then the first holding a relation.
+        let lo: u64 = 0
+        let hi = n
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let k = kinds_at(fd, blobs[mid])?
+            if k.ways || k.relations { hi = mid } else { lo = mid + 1 }
+        }
+        let ways = lo
+        hi = n
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if kinds_at(fd, blobs[mid])?.relations { hi = mid } else { lo = mid + 1 }
+        }
+        for i in 0..n {
+            if i <= ways { s.nodes.push(blobs[i]) }
+            if i >= ways && i <= lo { s.ways.push(blobs[i]) }
+            if i >= lo { s.relations.push(blobs[i]) }
+        }
+        return s
+    }
+    let kinds = collect(std.tasks.for_n_bounded<Result<routing_graph.pbf.Kinds, routing_graph.pbf.Invalid>>(n, workers) { i =>
+        try kinds_at(fd, blobs[i])
+    })?
+    for i in 0..n {
+        if kinds[i].nodes { s.nodes.push(blobs[i]) }
+        if kinds[i].ways { s.ways.push(blobs[i]) }
+        if kinds[i].relations { s.relations.push(blobs[i]) }
+    }
+    s
+}
+
+/// A file that breaks its promised order would silently lose elements. In block `i` of the `n` a
+/// pass reads, `earlier` types may only share the first block and `later` types only the last.
+fn check_order(sorted: bool, i: u64, n: u64, earlier: bool, later: bool) fails { routing_graph.pbf.Invalid } {
+    if sorted && ((earlier && i != 0) || (later && i + 1 != n)) {
+        fail routing_graph.pbf.Invalid { message: "elements out of order in a file declared sorted" }
+    }
+}
+
+// ---------------------------------------------------------------- import
+
+struct RelationPass { members: Vec<(u64, routing_graph.pbf.Member)>, stations: u64, excluded: Vec<i64> }
+
+/// `flags` holds the walking directions in bits 0-1 and whether the way is a station in bit 2.
+struct WayPass { ids: Vec<i64>, flags: Vec<u8>, lengths: Vec<u32>, refs: Vec<i64> }
+
+const STATION: u8 = 4
+
+@derive(Copy)
+struct Hit { index: u32, spot: Spot, blocked: bool }
+
+struct NodePass { hits: Vec<Hit>, stations: Vec<Point> }
+
+/// Sorts by 11-bit digits of the distance from the smallest value. OSM ids fit in 34 bits, so
+/// this takes four passes where comparison sorting takes about 22 rounds.
+@overflow(wrap)
+fn radix_sort(move values: Vec<i64>) -> Vec<i64> {
+    let n = values.len()
+    if n < 2 { return values }
+    let low = values[0]
+    let high = values[0]
+    for v in values {
+        if v < low { low = v }
+        if v > high { high = v }
+    }
+    let range = high.to_u64() - low.to_u64()
+    let from = values
+    let to = Vec.filled(n, 0i64)
+    let shift: u64 = 0
+    while shift < 64 && (range >> shift) != 0 {
+        let at = [0u64; 2048]
+        for v in from { at[((v.to_u64() - low.to_u64()) >> shift) & 2047] += 1 }
+        let sum: u64 = 0
+        for d in 0..2048 {
+            let count = at[d]
+            at[d] = sum
+            sum += count
+        }
+        for v in from {
+            let d = ((v.to_u64() - low.to_u64()) >> shift) & 2047
+            to[at[d]] = v
+            at[d] += 1
+        }
+        std.mem.swap(mut from, mut to)
+        shift += 11
+    }
+    from
+}
+
+/// Index of the first element of `ids[from..]` that is at least `id`.
+fn lower_bound(ids: [i64], from: u64, id: i64) -> u64 {
+    let lo = from
+    let hi = ids.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if ids[mid] < id { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Finds `id`, starting from where the previous lookup ended: blocks list their nodes in id
+/// order, so that is usually a step away. Any order is still answered correctly.
+@inline
+fn seek(ids: [i64], mut cursor: u64, id: i64) -> bool {
+    if cursor > 0 && ids[cursor - 1] >= id { cursor = lower_bound(ids, 0, id) }
+    let steps: u64 = 0
+    while cursor < ids.len() && ids[cursor] < id {
+        if steps == 16 {
+            cursor = lower_bound(ids, cursor, id)
+            break
+        }
+        cursor += 1
+        steps += 1
+    }
+    cursor < ids.len() && ids[cursor] == id
+}
+
+fn read_relations(
+    fd: std.os.Fd, blob: routing_graph.pbf.Blob, known: Map<str, routing_graph.policy.Word>,
+    sorted: bool, i: u64, n: u64,
+) -> RelationPass needs { std.sys.Fs } fails { routing_graph.pbf.Invalid } {
+    let d = routing_graph.pbf.load(fd, blob)?
+    let b = routing_graph.pbf.Block.parse(d, known)?
+    let k = b.kinds(d)?
+    check_order(sorted, i, n, k.nodes || k.ways, false)?
+    let out = RelationPass { members: [], stations: 0, excluded: [] }
+    for r in b.relations(d)? {
+        let excludes = r.tags.relation_type == .RestrictionFoot
+            || routing_graph.policy.present(r.tags.restriction_foot)
+            || routing_graph.policy.present(r.tags.restriction_foot_conditional)
+        let is_station = routing_graph.policy.station(r.tags)
+        if !excludes && !is_station { continue }
+        for m in r.members(d)? {
+            if is_station { out.members.push((out.stations, m)) }
+            if excludes && m is .Way(id) { out.excluded.push(id) }
+        }
+        if is_station { out.stations += 1 }
+    }
+    out
+}
+
+/// Keeps walkable ways, stations and members of station relations.
+fn read_ways(
+    fd: std.os.Fd, blob: routing_graph.pbf.Blob, known: Map<str, routing_graph.policy.Word>,
+    way_members: Map<i64, Vec<u64>>, sorted: bool, i: u64, n: u64,
+) -> WayPass needs { std.sys.Fs } fails { routing_graph.pbf.Invalid } {
+    let d = routing_graph.pbf.load(fd, blob)?
+    let b = routing_graph.pbf.Block.parse(d, known)?
+    let k = b.kinds(d)?
+    check_order(sorted, i, n, k.nodes, k.relations)?
+    let out = WayPass { ids: [], flags: [], lengths: [], refs: [] }
+    for w in b.ways(d)? {
+        let direction = routing_graph.policy.directions(w.tags)
+        let is_station = routing_graph.policy.station(w.tags)
+        if direction == 0 && !is_station && !way_members.contains(w.id) { continue }
+        out.ids.push(w.id)
+        out.flags.push(if is_station { direction | STATION } else { direction })
+        out.lengths.push(w.push_refs(d, mut out.refs)?.to_u32())
+    }
+    out
+}
+
+/// Keeps nodes listed in the sorted `ids`, and every station.
+fn read_nodes(
+    fd: std.os.Fd, blob: routing_graph.pbf.Blob, known: Map<str, routing_graph.policy.Word>,
+    ids: [i64], bounds: Bounds, sorted: bool, i: u64, n: u64,
+) -> NodePass needs { std.sys.Fs } fails { routing_graph.pbf.Invalid } {
+    let d = routing_graph.pbf.load(fd, blob)?
+    let b = routing_graph.pbf.Block.parse(d, known)?
+    let k = b.kinds(d)?
+    check_order(sorted, i, n, false, k.ways || k.relations)?
+    let out = NodePass { hits: [], stations: [] }
+    let cursor: u64 = 0
+    b.each_node(d) { node =>
+        let spot = Spot { lat: node.lat, lon: node.lon }
+        if seek(ids, mut cursor, node.id) {
+            out.hits.push(Hit { index: cursor.to_u32(), spot, blocked: routing_graph.policy.blocked(node.tags) })
+        }
+        if routing_graph.policy.station(node.tags) && spot.valid() && bounds.contains(spot.point()) {
+            out.stations.push(spot.point())
+        }
+    }?
+    out
+}
+
+pub fn import(fd: std.os.Fd, bounds: Bounds, workers: u64) -> Graph
+    needs { std.sys.Fs, std.tasks.Tasks } fails { routing_graph.pbf.Invalid }
+{
+    let file = routing_graph.pbf.layout(fd)?
+    let sorted = file.sorted
+    let sections = sections(fd, file, workers)?
+    let known = routing_graph.policy.words()
+
+    // Relations come first: untagged members of a station still count towards its position.
+    let relation_blobs = sections.relations.len()
+    let relation_parts = collect(std.tasks.for_n_bounded<Result<RelationPass, routing_graph.pbf.Invalid>>(relation_blobs, workers) { i =>
+        try read_relations(fd, sections.relations[i], known, sorted, i, relation_blobs)
+    })?
+    let extents: Vec<Extent> = []
+    let node_members: Vec<(i64, u64)> = []
+    let way_members: Map<i64, Vec<u64>> = Map.new()
+    let excluded: Set<i64> = Set.new()
+    for part in relation_parts {
+        let base = extents.len()
+        for _ in 0..part.stations { extents.push(Extent {}) }
+        for (index, member) in part.members {
+            match member {
+                .Node(id) => node_members.push((id, base + index))
+                .Way(id) => way_members.push_entry(id, base + index)
+                .Relation(_) => {}
+            }
+        }
+        for id in part.excluded { let _ = excluded.insert(id) }
+    }
+
+    let way_blobs = sections.ways.len()
+    let ways = collect(std.tasks.for_n_bounded<Result<WayPass, routing_graph.pbf.Invalid>>(way_blobs, workers) { i =>
+        try read_ways(fd, sections.ways[i], known, way_members, sorted, i, way_blobs)
+    })?
+
+    // Every referenced node gets its rank among the sorted ids, replacing hash lookups with
+    // array indexing from here on.
+    let total = node_members.len()
+    for part in ways { total += part.refs.len() }
+    let ids: Vec<i64> = Vec.with_capacity(total)
+    for part in ways { ids.append_copy(part.refs) }
+    for (id, _) in node_members { ids.push(id) }
+    ids = radix_sort(move ids)
+    ids.dedup()
+    if ids.len() >= NO_NODE.to_u64() { fail routing_graph.pbf.Invalid { message: "too many nodes" } }
+
+    let node_blobs = sections.nodes.len()
+    let node_parts = collect(std.tasks.for_n_bounded<Result<NodePass, routing_graph.pbf.Invalid>>(node_blobs, workers) { i =>
+        try read_nodes(fd, sections.nodes[i], known, ids, bounds, sorted, i, node_blobs)
+    })?
+    let spots = Vec.filled(ids.len(), Spot { lat: MISSING, lon: 0i32 })
+    let blocked = Vec.filled(ids.len(), false)
+    let stations: Vec<Point> = []
+    for part in move node_parts {
+        for hit in part.hits {
+            let i = hit.index.to_u64()
+            if hit.blocked { blocked[i] = true }
+            if hit.spot.valid() { spots[i] = hit.spot }
+        }
+        for p in part.stations { stations.push(p) }
+    }
+
+    // Rank every way's refs in parallel; the build below then runs in file order.
+    let ranks = std.tasks.par_map_dynamic(ways, 1) { part =>
+        let out: Vec<u32> = Vec.with_capacity(part.refs.len())
+        for id in part.refs { out.push(lower_bound(ids, 0, id).to_u32()) }
+        out
+    }
+    let graph = Graph { nodes: [], edges: [], stations: [], incomplete: 0 }
+    let numbers = Vec.filled(ids.len(), NO_NODE)
+    for p in 0..ways.len() {
+        let rank = ranks[p].view_of()
+        let start: u64 = 0
+        for w in 0..ways[p].ids.len() {
+            let refs = rank[start..start + ways[p].lengths[w].to_u64()]
+            start += refs.len()
+            let id = ways[p].ids[w]
+            let flags = ways[p].flags[w]
+            let members = way_members.get_view(id)
+            if flags >= STATION || members.is_some() {
+                let extent = Extent {}
+                for r in refs {
+                    let spot = spots[r.to_u64()]
+                    if spot.lat == MISSING { continue }
+                    extent.add(spot.point())
+                    if members is .Some(relations) {
+                        for i in 0..relations.len() { extents[relations[i]].add(spot.point()) }
+                    }
+                }
+                if flags >= STATION && extent.center() is .Some(center) {
+                    if bounds.contains(center) { stations.push(center) }
+                }
+            }
+            let direction = flags & 3
+            if direction == 0 { continue }
+            let complete = true
+            let near = false
+            for r in refs {
+                let spot = spots[r.to_u64()]
+                if spot.lat == MISSING { complete = false } else if !near && bounds.contains(spot.point()) { near = true }
+            }
+            if !complete { graph.incomplete += 1; continue }
+            if !near || excluded.contains(id) { continue }
+            for i in 1..refs.len() {
+                let a = refs[i - 1].to_u64()
+                let b = refs[i].to_u64()
+                if blocked[a] || blocked[b] || spots[a] == spots[b] { continue }
+                let from = graph.number(mut numbers, a, spots[a])
+                let to = graph.number(mut numbers, b, spots[b])
+                graph.edges.push(Edge { from, to, way: id, direction })
+            }
+        }
+    }
+    for (id, index) in node_members {
+        let spot = spots[lower_bound(ids, 0, id)]
+        if spot.lat != MISSING { extents[index].add(spot.point()) }
+    }
+    for extent in extents {
+        if extent.center() is .Some(center) {
+            if bounds.contains(center) { stations.push(center) }
+        }
+    }
+    graph.stations = stations
+    graph
+}
+
+/// The output index of the node ranked `i`, assigned at its first use by an edge.
+@inline
+fn Graph.number(mut g: Graph, mut numbers: Vec<u32>, i: u64, spot: Spot) -> u32 {
+    if numbers[i] == NO_NODE {
+        numbers[i] = g.nodes.len().to_u32()
+        g.nodes.push(spot.point())
+    }
+    numbers[i]
+}
+
+// ---------------------------------------------------------------- validation
+
+/// Why the router would reject the graph, if it would. Keep these limits aligned with
+/// WalkingGraph in src/lib/server/routing/graph.ts.
+pub fn Graph.problem(g: Graph) -> Option<str> {
+    if g.edges.is_empty() { return .Some("No walkable edges found in this region") }
+    for p in g.nodes { if p.lat.abs() > 85.0 { return .Some(COORDINATE) } }
+    for p in g.stations { if p.lat.abs() > 85.0 { return .Some(COORDINATE) } }
+    for e in g.edges {
+        let a = g.nodes[e.from.to_u64()]
+        let b = g.nodes[e.to.to_u64()]
+        let y = ((b.lat - a.lat) * DEGREE / 2.0).sin()
+        let x = ((b.lon - a.lon) * DEGREE / 2.0).sin()
+        let h = y * y + (a.lat * DEGREE).cos() * (b.lat * DEGREE).cos() * x * x
+        let meters = 12_742_000.0 * h.sqrt().asin()
+        if !(meters > 0.0 && meters <= 20_000.0) {
+            return .Some("Invalid graph segment length on OSM way ${e.way}: $meters meters")
+        }
+    }
+    .None
+}
+
+const COORDINATE: str = "Invalid graph coordinate (latitude must be within ±85 degrees)"

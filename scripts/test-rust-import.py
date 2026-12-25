@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Rust CLI regression checks. Requires osmium and a built release binary."""
+"""Graph builder CLI regression checks. Requires osmium and a built release binary.
+
+Checks the Rust builder, or the one named by ROUTING_GRAPH_BINARY."""
 import json
 import math
 import os
@@ -14,7 +16,8 @@ import zlib
 import osmium
 
 ROOT = Path(__file__).resolve().parent.parent
-BINARY = ROOT / 'routing-graph-rs/target/release/routing-graph'
+BINARY = Path(os.environ.get('ROUTING_GRAPH_BINARY',
+                             ROOT / 'routing-graph-rs/target/release/routing-graph'))
 BOUNDS = ['13.3', '52.4', '13.5', '52.6']
 # Reuse the access/barrier/restriction/station fixture and its Python assertions.
 fixture = runpy.run_path(str(ROOT / 'scripts/test-walking-import.py'))
@@ -27,7 +30,7 @@ def command(source, output, region='fixture'):
 def build(source, output, region='fixture', threads=None):
     env = os.environ.copy()
     if threads is not None:
-        env['RAYON_NUM_THREADS'] = str(threads)
+        env['RAYON_NUM_THREADS'] = env['BLOOD_THREADS'] = str(threads)
     return subprocess.run(command(source, output, region), capture_output=True, text=True, env=env)
 
 
@@ -265,4 +268,4 @@ with tempfile.TemporaryDirectory(prefix='rust-import-test-') as directory:
     assert final['region'] in regions and len(final['edges']) == 49_999
     assert not list(root.glob('*.tmp'))
 
-print('Rust PBF parity, mixed and sorted blobs, deterministic parallel decoding, path safety, graph validation and concurrent publication checks passed.')
+print('PBF parity, mixed and sorted blobs, deterministic parallel decoding, path safety, graph validation and concurrent publication checks passed.')

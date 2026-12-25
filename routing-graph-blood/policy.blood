@@ -1,0 +1,199 @@
+/// Pedestrian access policy. Keep aligned with `flags`, `blocked` and `station` in
+/// routing-graph-rs/src/main.rs: both builders must produce the same graph.
+namespace routing_graph.policy
+
+/// Every tag key or value the policy distinguishes. Blocks classify each string once, so
+/// evaluating a way or node compares small enums instead of text.
+@derive(Eq, Copy)
+pub enum Word {
+    Absent, Empty, Other,
+    Highway, Railway, Foot, Access, FootConditional, AccessConditional, OpeningHours, Area,
+    Construction, Indoor, Conveying, OnewayFoot, Oneway, OnewayFootConditional,
+    FootForwardConditional, FootBackwardConditional, FootForward, FootBackward, Barrier, Type,
+    RestrictionFoot, RestrictionFootConditional,
+    Yes, No, Designated, Permissive, Official, UseSidepath, Station, Halt, One, MinusOne, Zero,
+    False, Entrance, Bollard, Kerb,
+    Footway, Path, Pedestrian, Steps, LivingStreet, Residential, Service, Unclassified, Tertiary,
+    TertiaryLink, Secondary, SecondaryLink, Primary, PrimaryLink, Track,
+}
+
+pub fn words() -> Map<str, Word> {
+    let m: Map<str, Word> = Map.new()
+    m.insert("highway", .Highway)
+    m.insert("railway", .Railway)
+    m.insert("foot", .Foot)
+    m.insert("access", .Access)
+    m.insert("foot:conditional", .FootConditional)
+    m.insert("access:conditional", .AccessConditional)
+    m.insert("opening_hours", .OpeningHours)
+    m.insert("area", .Area)
+    m.insert("construction", .Construction)
+    m.insert("indoor", .Indoor)
+    m.insert("conveying", .Conveying)
+    m.insert("oneway:foot", .OnewayFoot)
+    m.insert("oneway", .Oneway)
+    m.insert("oneway:foot:conditional", .OnewayFootConditional)
+    m.insert("foot:forward:conditional", .FootForwardConditional)
+    m.insert("foot:backward:conditional", .FootBackwardConditional)
+    m.insert("foot:forward", .FootForward)
+    m.insert("foot:backward", .FootBackward)
+    m.insert("barrier", .Barrier)
+    m.insert("type", .Type)
+    m.insert("restriction:foot", .RestrictionFoot)
+    m.insert("restriction:foot:conditional", .RestrictionFootConditional)
+    m.insert("yes", .Yes)
+    m.insert("no", .No)
+    m.insert("designated", .Designated)
+    m.insert("permissive", .Permissive)
+    m.insert("official", .Official)
+    m.insert("use_sidepath", .UseSidepath)
+    m.insert("station", .Station)
+    m.insert("halt", .Halt)
+    m.insert("1", .One)
+    m.insert("-1", .MinusOne)
+    m.insert("0", .Zero)
+    m.insert("false", .False)
+    m.insert("entrance", .Entrance)
+    m.insert("bollard", .Bollard)
+    m.insert("kerb", .Kerb)
+    m.insert("footway", .Footway)
+    m.insert("path", .Path)
+    m.insert("pedestrian", .Pedestrian)
+    m.insert("steps", .Steps)
+    m.insert("living_street", .LivingStreet)
+    m.insert("residential", .Residential)
+    m.insert("service", .Service)
+    m.insert("unclassified", .Unclassified)
+    m.insert("tertiary", .Tertiary)
+    m.insert("tertiary_link", .TertiaryLink)
+    m.insert("secondary", .Secondary)
+    m.insert("secondary_link", .SecondaryLink)
+    m.insert("primary", .Primary)
+    m.insert("primary_link", .PrimaryLink)
+    m.insert("track", .Track)
+    m
+}
+
+pub fn classify(words: Map<str, Word>, text: [u8]) -> Word {
+    if text.len() == 0 { return .Empty }
+    // The longest known word is `restriction:foot:conditional`.
+    if text.len() > 28 { return .Other }
+    words.lookup_bytes(text) ?? .Other
+}
+
+@derive(Copy)
+pub struct Tags {
+    pub highway: Word = .Absent
+    pub railway: Word = .Absent
+    pub foot: Word = .Absent
+    pub access: Word = .Absent
+    pub foot_conditional: Word = .Absent
+    pub access_conditional: Word = .Absent
+    pub opening_hours: Word = .Absent
+    pub area: Word = .Absent
+    pub construction: Word = .Absent
+    pub indoor: Word = .Absent
+    pub conveying: Word = .Absent
+    pub oneway_foot: Word = .Absent
+    pub oneway: Word = .Absent
+    pub oneway_foot_conditional: Word = .Absent
+    pub foot_forward_conditional: Word = .Absent
+    pub foot_backward_conditional: Word = .Absent
+    pub foot_forward: Word = .Absent
+    pub foot_backward: Word = .Absent
+    pub barrier: Word = .Absent
+    pub relation_type: Word = .Absent
+    pub restriction_foot: Word = .Absent
+    pub restriction_foot_conditional: Word = .Absent
+}
+
+/// Records one tag; a repeated key keeps its last value.
+pub fn Tags.set(mut t: Tags, key: Word, value: Word) {
+    match key {
+        .Highway => { t.highway = value }
+        .Railway => { t.railway = value }
+        .Foot => { t.foot = value }
+        .Access => { t.access = value }
+        .FootConditional => { t.foot_conditional = value }
+        .AccessConditional => { t.access_conditional = value }
+        .OpeningHours => { t.opening_hours = value }
+        .Area => { t.area = value }
+        .Construction => { t.construction = value }
+        .Indoor => { t.indoor = value }
+        .Conveying => { t.conveying = value }
+        .OnewayFoot => { t.oneway_foot = value }
+        .Oneway => { t.oneway = value }
+        .OnewayFootConditional => { t.oneway_foot_conditional = value }
+        .FootForwardConditional => { t.foot_forward_conditional = value }
+        .FootBackwardConditional => { t.foot_backward_conditional = value }
+        .FootForward => { t.foot_forward = value }
+        .FootBackward => { t.foot_backward = value }
+        .Barrier => { t.barrier = value }
+        .Type => { t.relation_type = value }
+        .RestrictionFoot => { t.restriction_foot = value }
+        .RestrictionFootConditional => { t.restriction_foot_conditional = value }
+        _ => {}
+    }
+}
+
+pub fn present(w: Word) -> bool { w != .Absent && w != .Empty }
+
+priv fn allowed(w: Word) -> bool { w is .Yes | .Designated | .Permissive | .Official }
+
+priv fn allowed_or_absent(w: Word) -> bool { w == .Absent || allowed(w) }
+
+priv fn accessible(t: Tags) -> bool {
+    !present(t.foot_conditional)
+        && !present(t.access_conditional)
+        && !present(t.opening_hours)
+        && allowed_or_absent(if t.foot != .Absent { t.foot } else { t.access })
+}
+
+pub fn station(t: Tags) -> bool { t.railway is .Station | .Halt }
+
+priv fn walkable_highway(w: Word) -> bool {
+    w is .Footway | .Path | .Pedestrian | .Steps | .LivingStreet | .Residential | .Service
+        | .Unclassified | .Tertiary | .TertiaryLink | .Secondary | .SecondaryLink | .Primary
+        | .PrimaryLink | .Track
+}
+
+/// Allowed walking directions of a way: bit 0 along its nodes, bit 1 against them.
+pub fn directions(t: Tags) -> u8 {
+    if !walkable_highway(t.highway)
+        || !accessible(t)
+        || t.area == .Yes
+        || present(t.construction)
+        || t.indoor == .Yes
+        || !(t.conveying is .Absent | .No)
+        || t.foot == .UseSidepath
+    {
+        return 0
+    }
+    if (t.highway is .Primary | .PrimaryLink | .Secondary | .SecondaryLink) && !allowed(t.foot) {
+        return 0
+    }
+    if present(t.oneway_foot_conditional)
+        || present(t.foot_forward_conditional)
+        || present(t.foot_backward_conditional)
+        || (t.oneway_foot == .Absent
+            && (t.highway is .Footway | .Path | .Pedestrian | .Steps)
+            && (t.oneway is .Yes | .One | .MinusOne))
+    {
+        return 0
+    }
+    let direction: u8 = match t.oneway_foot {
+        .Yes | .One => 1,
+        .MinusOne => 2,
+        .Absent | .No | .Zero | .False => 3,
+        _ => return 0,
+    }
+    if !allowed_or_absent(t.foot_forward) { direction = direction & 2 }
+    if !allowed_or_absent(t.foot_backward) { direction = direction & 1 }
+    direction
+}
+
+/// Whether a node stops pedestrians.
+pub fn blocked(t: Tags) -> bool {
+    !accessible(t)
+        || (!(t.barrier is .Absent | .No | .Entrance | .Bollard | .Kerb) && !allowed(t.foot))
+}

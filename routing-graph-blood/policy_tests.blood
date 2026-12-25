@@ -1,0 +1,38 @@
+namespace routing_graph.policy
+
+priv fn tags_of(pairs: [(str, str)]) -> Tags {
+    let known = words()
+    let t = Tags {}
+    for (key, value) in pairs { t.set(classify(known, key), classify(known, value)) }
+    t
+}
+
+test "pedestrian policy matches the Rust builder's cases" {
+    assert directions(tags_of([("highway", "residential"), ("oneway", "yes")])) == 3
+    assert directions(tags_of([("highway", "footway"), ("oneway:foot", "yes")])) == 1
+    assert directions(tags_of([("highway", "footway"), ("oneway:foot", "-1")])) == 2
+    assert directions(tags_of([("highway", "footway"), ("oneway", "yes")])) == 0
+    assert directions(tags_of([("highway", "footway"), ("foot:backward", "no")])) == 1
+    assert directions(tags_of([("highway", "footway"), ("foot:forward", "no")])) == 2
+    assert directions(tags_of([("highway", "path"), ("access", "private")])) == 0
+    assert directions(tags_of([("highway", "path"), ("access", "private"), ("foot", "yes")])) == 3
+    assert directions(tags_of([("highway", "footway"), ("area", "yes")])) == 0
+    assert directions(tags_of([("highway", "primary")])) == 0
+    assert directions(tags_of([("highway", "primary"), ("foot", "yes")])) == 3
+    assert directions(tags_of([("highway", "motorway")])) == 0
+    assert directions(tags_of([("highway", "footway"), ("foot:conditional", "yes @ (Mo-Fr)")])) == 0
+}
+
+test "empty values count as set but not present" {
+    assert directions(tags_of([("highway", "footway"), ("construction", "")])) == 3
+    assert directions(tags_of([("highway", "footway"), ("access", "")])) == 0
+    assert directions(tags_of([("highway", "footway"), ("conveying", "")])) == 0
+}
+
+test "barriers block unless walking is allowed" {
+    assert blocked(tags_of([("barrier", "gate"), ("access", "private")]))
+    assert blocked(tags_of([("barrier", "gate")]))
+    assert !blocked(tags_of([("barrier", "gate"), ("foot", "yes")]))
+    assert !blocked(tags_of([("barrier", "bollard")]))
+    assert !blocked(tags_of([]))
+}

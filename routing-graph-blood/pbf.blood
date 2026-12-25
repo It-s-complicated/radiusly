@@ -1,0 +1,457 @@
+/// The OSM PBF subset the importer needs: blob framing, zlib payloads and the id, tag, ref,
+/// member and coordinate fields. Metadata such as authors and timestamps is skipped undecoded.
+/// Format: https://wiki.openstreetmap.org/wiki/PBF_Format
+namespace routing_graph.pbf
+
+/// Why the input can't be read as an OSM PBF.
+@derive(Eq)
+pub struct Invalid { pub message: str }
+
+impl std.Show for Invalid {
+    fn show(x: Self, mut s: str) { s.push(x.message) }
+}
+
+/// Limits from the format specification.
+const MAX_HEADER: u64 = 65_536
+const MAX_BLOB: u64 = 33_554_432
+
+/// A byte range of the buffer being parsed.
+@derive(Copy)
+pub struct Span { pub from: u64, pub to: u64 }
+
+/// One protobuf field: `number` in the format's schema, and either a varint `value` or, for
+/// length-delimited fields, the payload's `span`.
+@derive(Copy)
+priv struct Field { number: u64, bytes: bool, value: u64, span: Span }
+
+@inline
+fn varint(d: [u8], mut at: u64) -> u64 fails { Invalid } {
+    if at < d.len() {
+        let b = d[at]
+        if b < 128 { at += 1; return b.to_u64() }
+    }
+    long_varint(d, mut at)?
+}
+
+fn long_varint(d: [u8], mut at: u64) -> u64 fails { Invalid } {
+    let value: u64 = 0
+    let shift: u64 = 0
+    while at < d.len() && shift < 64 {
+        let b = d[at].to_u64()
+        at += 1
+        value = value | ((b & 127) << shift)
+        if b < 128 { return value }
+        shift += 7
+    }
+    fail Invalid { message: "truncated or oversized integer" }
+}
+
+@inline
+fn zigzag(v: u64) -> i64 { ((v >> 1) ^ (0u64).wrapping_sub(v & 1)).to_i64() }
+
+/// The next field of the message in `d[at..end]`.
+fn next_field(d: [u8], mut at: u64, end: u64) -> Field fails { Invalid } {
+    let key = varint(d, mut at)?
+    let number = key >> 3
+    let none = Span { from: 0, to: 0 }
+    match key & 7 {
+        0 => {
+            let value = varint(d, mut at)?
+            if at > end { fail Invalid { message: "field exceeds its message" } }
+            Field { number, bytes: false, value, span: none }
+        }
+        2 => {
+            let len = varint(d, mut at)?
+            if at > end || len > end - at { fail Invalid { message: "field exceeds its message" } }
+            let from = at
+            at += len
+            Field { number, bytes: true, value: 0, span: Span { from, to: at } }
+        }
+        1 | 5 => {
+            let width: u64 = if key & 7 == 1 { 8 } else { 4 }
+            if at > end || width > end - at { fail Invalid { message: "field exceeds its message" } }
+            at += width
+            // No field we read is fixed-width; number 0 is never matched.
+            Field { number: 0, bytes: false, value: 0, span: none }
+        }
+        _ => fail Invalid { message: "unsupported field encoding" },
+    }
+}
+
+/// A packed field's payload. Splitting one across several fields is legal protobuf that no OSM
+/// writer produces, so refuse it rather than silently keep only one part.
+fn set_packed(mut slot: Span, f: Field) fails { Invalid } {
+    if !f.bytes || slot.to != 0 { fail Invalid { message: "unsupported packed field" } }
+    slot = f.span
+}
+
+// ---------------------------------------------------------------- blobs
+
+/// Where a data blob's payload lies in the file.
+@derive(Copy)
+pub struct Blob { pub at: u64, pub size: u64 }
+
+pub struct Layout {
+    /// `OSMData` blobs in file order.
+    pub blobs: Vec<Blob>
+    /// The header promises nodes, then ways, then relations.
+    pub sorted: bool
+}
+
+/// Reads exactly `len` bytes at `at` into `into`, replacing its contents.
+fn read_exact(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { Invalid } {
+    into.clear()
+    while into.len() < len {
+        let have = into.len()
+        let got = std.sys.Fs.read_at(fd, at + have, len - have, mut into) catch { std.sys.IoError { kind, .. } => fail Invalid { message: "read failed: ${kind.message()}" } }
+        if got == 0 {
+            fail Invalid { message: "truncated file" }
+        }
+    }
+}
+
+/// Walks the blob headers without reading data payloads.
+pub fn layout(fd: std.os.Fd) -> Layout needs { std.sys.Fs } fails { Invalid } {
+    let size = std.sys.Fs.size(fd) catch { std.sys.IoError { kind, .. } => fail Invalid { message: "read failed: ${kind.message()}" } }
+    let blobs: Vec<Blob> = []
+    let sorted = false
+    let buffer = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < size {
+        if size - at < 4 { fail Invalid { message: "truncated file" } }
+        read_exact(fd, at, 4, mut buffer)?
+        let header = std.bytes.load_u32_be(buffer, 0).to_u64()
+        at += 4
+        if header > MAX_HEADER || header > size - at { fail Invalid { message: "bad blob header size" } }
+        read_exact(fd, at, header, mut buffer)?
+        at += header
+        let kind = Span { from: 0, to: 0 }
+        let data: Option<u64> = .None
+        let p: u64 = 0
+        while p < header {
+            let f = next_field(buffer, mut p, header)?
+            match f.number {
+                1 if f.bytes => { kind = f.span }
+                3 if !f.bytes => { data = .Some(f.value) }
+                _ => {}
+            }
+        }
+        let .Some(length) = data else { fail Invalid { message: "blob header without a size" } }
+        if length > MAX_BLOB || length > size - at { fail Invalid { message: "bad blob size" } }
+        let name = buffer.view_range(kind.from, kind.to)
+        if std.bytes.eq(name, "OSMData") {
+            blobs.push(Blob { at, size: length })
+        } else if std.bytes.eq(name, "OSMHeader") {
+            sorted = read_header(fd, Blob { at, size: length })?
+        }
+        // Other blob types are extensions a reader must skip.
+        at += length
+    }
+    Layout { blobs, sorted }
+}
+
+/// Checks the file's required features and returns whether it declares sorted elements.
+fn read_header(fd: std.os.Fd, blob: Blob) -> bool needs { std.sys.Fs } fails { Invalid } {
+    let data = load(fd, blob)?
+    let d = data.view_of()
+    let sorted = false
+    let at: u64 = 0
+    while at < d.len() {
+        let f = next_field(d, mut at, d.len())?
+        if !f.bytes { continue }
+        let text = d[f.span.from..f.span.to]
+        if f.number == 4 && !std.bytes.eq(text, "OsmSchema-V0.6") && !std.bytes.eq(text, "DenseNodes")
+            && !std.bytes.eq(text, "HistoricalInformation")
+        {
+            fail Invalid { message: "unsupported required feature" }
+        }
+        if f.number == 5 && std.bytes.eq(text, "Sort.Type_then_ID") { sorted = true }
+    }
+    sorted
+}
+
+/// Reads and decompresses `blob`.
+pub fn load(fd: std.os.Fd, blob: Blob) -> Vec<u8> needs { std.sys.Fs } fails { Invalid } {
+    let buffer = std.bytes.Bytes.with_capacity(blob.size)
+    read_exact(fd, blob.at, blob.size, mut buffer)?
+    let raw = buffer.view_of()
+    let size: u64 = 0
+    let plain = Span { from: 0, to: 0 }
+    let zlib = Span { from: 0, to: 0 }
+    let at: u64 = 0
+    while at < raw.len() {
+        let f = next_field(raw, mut at, raw.len())?
+        match f.number {
+            1 if f.bytes => { plain = f.span }
+            2 if !f.bytes => { size = f.value }
+            3 if f.bytes => { zlib = f.span }
+            4 | 5 | 6 | 7 => fail Invalid { message: "unsupported blob compression" },
+            _ => {}
+        }
+    }
+    if plain.to != 0 { return raw[plain.from..plain.to].to_vec() }
+    if zlib.to == 0 { fail Invalid { message: "blob without data" } }
+    if size > MAX_BLOB { fail Invalid { message: "bad blob size" } }
+    let data = try {
+        std.compress.deflate.inflate_zlib(raw[zlib.from..zlib.to], std.compress.deflate.Options { max_out: size, size_hint: size })?
+    } catch {
+        _ => fail Invalid { message: "corrupt compressed blob" },
+    }
+    if data.len() != size { fail Invalid { message: "blob size mismatch" } }
+    data
+}
+
+// ---------------------------------------------------------------- blocks
+
+/// A decoded block's shared parts; `groups` are the element groups in file order.
+pub struct Block {
+    words: Vec<routing_graph.policy.Word>
+    pub groups: Vec<Span>
+    granularity: i64
+    lat_offset: i64
+    lon_offset: i64
+}
+
+pub fn Block.parse(d: [u8], known: Map<str, routing_graph.policy.Word>) -> Block fails { Invalid } {
+    let b = Block { words: [], groups: [], granularity: 100, lat_offset: 0, lon_offset: 0 }
+    let at: u64 = 0
+    while at < d.len() {
+        let f = next_field(d, mut at, d.len())?
+        match f.number {
+            1 if f.bytes => {
+                let p = f.span.from
+                while p < f.span.to {
+                    let s = next_field(d, mut p, f.span.to)?
+                    if s.number == 1 && s.bytes { b.words.push(routing_graph.policy.classify(known, d[s.span.from..s.span.to])) }
+                }
+            }
+            2 if f.bytes => b.groups.push(f.span),
+            17 if !f.bytes => { b.granularity = f.value.to_i64() }
+            19 if !f.bytes => { b.lat_offset = f.value.to_i64() }
+            20 if !f.bytes => { b.lon_offset = f.value.to_i64() }
+            _ => {}
+        }
+    }
+    b
+}
+
+fn Block.word(b: Block, index: u64) -> routing_graph.policy.Word fails { Invalid } {
+    if index >= b.words.len() { fail Invalid { message: "string index out of range" } }
+    b.words[index]
+}
+
+/// Units of 1e-7 degrees, OSM's own precision.
+fn decimicro(offset: i64, granularity: i64, raw: i64) -> i32 {
+    (offset.wrapping_add(granularity.wrapping_mul(raw)) / 100).to_i32()
+}
+
+/// Which element types a block holds.
+@derive(Copy)
+pub struct Kinds { pub nodes: bool, pub ways: bool, pub relations: bool }
+
+pub fn Block.kinds(b: Block, d: [u8]) -> Kinds fails { Invalid } {
+    let k = Kinds { nodes: false, ways: false, relations: false }
+    for g in b.groups {
+        let at = g.from
+        while at < g.to {
+            match next_field(d, mut at, g.to)?.number {
+                1 | 2 => { k.nodes = true }
+                3 => { k.ways = true }
+                4 => { k.relations = true }
+                _ => {}
+            }
+        }
+    }
+    k
+}
+
+/// Tags from parallel key and value index lists.
+fn Block.tags(b: Block, d: [u8], keys: Span, vals: Span) -> routing_graph.policy.Tags fails { Invalid } {
+    let t = routing_graph.policy.Tags {}
+    let k = keys.from
+    let v = vals.from
+    while k < keys.to && v < vals.to {
+        let key = b.word(varint(d, mut k)?)?
+        let value = varint(d, mut v)?
+        if key != .Other { t.set(key, b.word(value)?) }
+    }
+    t
+}
+
+@derive(Copy)
+pub struct Node { pub id: i64, pub lat: i32, pub lon: i32, pub tags: routing_graph.policy.Tags }
+
+/// Calls `visit` for each node: regular nodes of a group first, then its dense nodes.
+pub fn Block.each_node(b: Block, d: [u8], visit: (Node) -> ()) fails { Invalid } {
+    for g in b.groups {
+        let at = g.from
+        while at < g.to {
+            let f = next_field(d, mut at, g.to)?
+            if f.number == 1 && f.bytes { visit(b.node(d, f.span)?) }
+        }
+        at = g.from
+        while at < g.to {
+            let f = next_field(d, mut at, g.to)?
+            if f.number != 2 || !f.bytes { continue }
+            let ids = Span { from: 0, to: 0 }
+            let lats = ids
+            let lons = ids
+            let tags = ids
+            let p = f.span.from
+            while p < f.span.to {
+                let part = next_field(d, mut p, f.span.to)?
+                match part.number {
+                    1 => set_packed(mut ids, part)?,
+                    8 => set_packed(mut lats, part)?,
+                    9 => set_packed(mut lons, part)?,
+                    10 => set_packed(mut tags, part)?,
+                    _ => {}
+                }
+            }
+            let id: i64 = 0
+            let lat: i64 = 0
+            let lon: i64 = 0
+            while ids.from < ids.to {
+                if lats.from >= lats.to || lons.from >= lons.to { fail Invalid { message: "uneven dense nodes" } }
+                id = id.wrapping_add(zigzag(varint(d, mut ids.from)?))
+                lat = lat.wrapping_add(zigzag(varint(d, mut lats.from)?))
+                lon = lon.wrapping_add(zigzag(varint(d, mut lons.from)?))
+                let t = routing_graph.policy.Tags {}
+                while tags.from < tags.to {
+                    let key = varint(d, mut tags.from)?
+                    if key == 0 { break }
+                    let value = varint(d, mut tags.from)?
+                    let word = b.word(key)?
+                    if word != .Other { t.set(word, b.word(value)?) }
+                }
+                visit(Node {
+                    id,
+                    lat: decimicro(b.lat_offset, b.granularity, lat),
+                    lon: decimicro(b.lon_offset, b.granularity, lon),
+                    tags: t,
+                })
+            }
+        }
+    }
+}
+
+fn Block.node(b: Block, d: [u8], s: Span) -> Node fails { Invalid } {
+    let id: i64 = 0
+    let lat: i64 = 0
+    let lon: i64 = 0
+    let keys = Span { from: 0, to: 0 }
+    let vals = keys
+    let at = s.from
+    while at < s.to {
+        let f = next_field(d, mut at, s.to)?
+        match f.number {
+            1 => { id = zigzag(f.value) }
+            2 => set_packed(mut keys, f)?,
+            3 => set_packed(mut vals, f)?,
+            8 => { lat = zigzag(f.value) }
+            9 => { lon = zigzag(f.value) }
+            _ => {}
+        }
+    }
+    Node {
+        id,
+        lat: decimicro(b.lat_offset, b.granularity, lat),
+        lon: decimicro(b.lon_offset, b.granularity, lon),
+        tags: b.tags(d, keys, vals)?,
+    }
+}
+
+@derive(Copy)
+pub struct Way { pub id: i64, pub tags: routing_graph.policy.Tags, refs: Span }
+
+pub fn Block.ways(b: Block, d: [u8]) -> Vec<Way> fails { Invalid } {
+    let out: Vec<Way> = []
+    for g in b.groups {
+        let at = g.from
+        while at < g.to {
+            let f = next_field(d, mut at, g.to)?
+            if f.number != 3 || !f.bytes { continue }
+            let id: i64 = 0
+            let keys = Span { from: 0, to: 0 }
+            let vals = keys
+            let refs = keys
+            let p = f.span.from
+            while p < f.span.to {
+                let part = next_field(d, mut p, f.span.to)?
+                match part.number {
+                    1 => { id = part.value.to_i64() }
+                    2 => set_packed(mut keys, part)?,
+                    3 => set_packed(mut vals, part)?,
+                    8 => set_packed(mut refs, part)?,
+                    _ => {}
+                }
+            }
+            out.push(Way { id, tags: b.tags(d, keys, vals)?, refs })
+        }
+    }
+    out
+}
+
+/// Appends the way's node ids to `out` and returns how many there were.
+pub fn Way.push_refs(w: Way, d: [u8], mut out: Vec<i64>) -> u64 fails { Invalid } {
+    let before = out.len()
+    let at = w.refs.from
+    let id: i64 = 0
+    while at < w.refs.to {
+        id = id.wrapping_add(zigzag(varint(d, mut at)?))
+        out.push(id)
+    }
+    out.len() - before
+}
+
+@derive(Copy)
+pub struct Relation { pub tags: routing_graph.policy.Tags, members: Span, types: Span }
+
+@derive(Eq, Copy)
+pub enum Member { Node(i64), Way(i64), Relation(i64) }
+
+pub fn Block.relations(b: Block, d: [u8]) -> Vec<Relation> fails { Invalid } {
+    let out: Vec<Relation> = []
+    for g in b.groups {
+        let at = g.from
+        while at < g.to {
+            let f = next_field(d, mut at, g.to)?
+            if f.number != 4 || !f.bytes { continue }
+            let keys = Span { from: 0, to: 0 }
+            let vals = keys
+            let members = keys
+            let types = keys
+            let p = f.span.from
+            while p < f.span.to {
+                let part = next_field(d, mut p, f.span.to)?
+                match part.number {
+                    2 => set_packed(mut keys, part)?,
+                    3 => set_packed(mut vals, part)?,
+                    9 => set_packed(mut members, part)?,
+                    10 => set_packed(mut types, part)?,
+                    _ => {}
+                }
+            }
+            out.push(Relation { tags: b.tags(d, keys, vals)?, members, types })
+        }
+    }
+    out
+}
+
+pub fn Relation.members(r: Relation, d: [u8]) -> Vec<Member> fails { Invalid } {
+    let out: Vec<Member> = []
+    let at = r.members.from
+    let kind = r.types.from
+    let id: i64 = 0
+    while at < r.members.to {
+        if kind >= r.types.to { fail Invalid { message: "uneven relation members" } }
+        id = id.wrapping_add(zigzag(varint(d, mut at)?))
+        out.push(match varint(d, mut kind)? {
+            0 => .Node(id),
+            1 => .Way(id),
+            2 => .Relation(id),
+            _ => fail Invalid { message: "unknown relation member type" },
+        })
+    }
+    out
+}

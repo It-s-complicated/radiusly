@@ -1,0 +1,335 @@
+{
+	"platform": "Linux-7.0.14-26-pve-x86_64-with-glibc2.41",
+	"cpuCount": 12,
+	"cpuModel": "AMD Ryzen 5 PRO 5650G with Radeon Graphics",
+	"rayonNumThreads": "default",
+	"input": "/tmp/claude-0/-root-radiusly/a5f7af92-7b72-4c15-a248-6cda7b79db7f/scratchpad/osm/brandenburg-261201.osm.pbf",
+	"inputBytes": 298100158,
+	"inputSha256": "c1c2c99bc2457c63e1a29381d8fd738cce1addd950448f21abb69a07ed302e24",
+	"bounds": [13.08, 52.33, 13.77, 52.68],
+	"region": "berlin",
+	"binaries": {
+		"rust-before": {
+			"path": "/tmp/claude-0/-root-radiusly/a5f7af92-7b72-4c15-a248-6cda7b79db7f/scratchpad/rust-base",
+			"sha256": "86b39651ea040778738068984bbff74b752c120a82bf85393af2f50900675ff5"
+		},
+		"rust-after": {
+			"path": "/root/radiusly/routing-graph-rs/target/release/routing-graph",
+			"sha256": "a9207a038bd9d3337ae1ec48b2d588f945326db2a5ecceb52ebe4f8dd64a0a87"
+		},
+		"blood": {
+			"path": "/tmp/claude-0/-root-radiusly/a5f7af92-7b72-4c15-a248-6cda7b79db7f/scratchpad/blood-graph",
+			"sha256": "ac1953ec4a31b58302ce76fed718b463c7fd83094ef1455a13cee9640fc5cedb"
+		}
+	},
+	"warmups": [
+		{
+			"wallSeconds": 6.93515694513917,
+			"cpuSeconds": 19.408776,
+			"peakRssKiB": 617044,
+			"summary": {
+				"bytes": 116908985,
+				"dataVersion": "c1c2c99bc2457c63-23ef06775bbb",
+				"incompleteWaysSkipped": 0,
+				"nodes": 2024042,
+				"segments": 2221676,
+				"stations": 525
+			},
+			"normalizedSha256": "4db3d09b2aa0b37f47a42fa89218a53d084bca782412d5d462e05ce697b32971",
+			"binary": "rust-before",
+			"round": 1
+		},
+		{
+			"wallSeconds": 1.7538232086226344,
+			"cpuSeconds": 9.548532,
+			"peakRssKiB": 346712,
+			"summary": {
+				"bytes": 116908985,
+				"dataVersion": "c1c2c99bc2457c63-c34cb3016469",
+				"incompleteWaysSkipped": 0,
+				"nodes": 2024042,
+				"segments": 2221676,
+				"stations": 525
+			},
+			"normalizedSha256": "4db3d09b2aa0b37f47a42fa89218a53d084bca782412d5d462e05ce697b32971",
+			"binary": "rust-after",
+			"round": 1
+		},
+		{
+			"wallSeconds": 1.092204760760069,
+			"cpuSeconds": 4.16134,
+			"peakRssKiB": 333464,
+			"summary": {
+				"bytes": 116908985,
+				"dataVersion": "c1c2c99bc2457c63-ac1953ec4a31",
+				"incompleteWaysSkipped": 0,
+				"nodes": 2024042,
+				"segments": 2221676,
+				"stations": 525
+			},
+			"normalizedSha256": "4db3d09b2aa0b37f47a42fa89218a53d084bca782412d5d462e05ce697b32971",
+			"binary": "blood",
+			"round": 1
+		}
+	],
+	"samples": [
+		{
+			"wallSeconds": 6.932686211541295,
+			"cpuSeconds": 19.501431,
+			"peakRssKiB": 614700,
+			"summary": {
+				"bytes": 116908985,
+				"dataVersion": "c1c2c99bc2457c63-23ef06775bbb",
+				"incompleteWaysSkipped": 0,
+				"nodes": 2024042,
+				"segments": 2221676,
+				"stations": 525
+			},
+			"normalizedSha256": "4db3d09b2aa0b37f47a42fa89218a53d084bca782412d5d462e05ce697b32971",
+			"binary": "rust-before",
+			"round": 1
+		},
+		{
+			"wallSeconds": 1.7475342070683837,
+			"cpuSeconds": 9.508308000000001,
+			"peakRssKiB": 352136,
+			"summary": {
+				"bytes": 116908985,
+				"dataVersion": "c1c2c99bc2457c63-c34cb3016469",
+				"incompleteWaysSkipped": 0,
+				"nodes": 2024042,
+				"segments": 2221676,
+				"stations": 525
+			},
+			"normalizedSha256": "4db3d09b2aa0b37f47a42fa89218a53d084bca782412d5d462e05ce697b32971",
+			"binary": "rust-after",
+			"round": 1
+		},
+		{
+			"wallSeconds": 1.0967640466988087,
+			"cpuSeconds": 4.129932,
+			"peakRssKiB": 332808,
+			"summary": {
+				"bytes": 116908985,
+				"dataVersion": "c1c2c99bc2457c63-ac1953ec4a31",
+				"incompleteWaysSkipped": 0,
+				"nodes": 2024042,
+				"segments": 2221676,
+				"stations": 525
+			},
+			"normalizedSha256": "4db3d09b2aa0b37f47a42fa89218a53d084bca782412d5d462e05ce697b32971",
+			"binary": "blood",
+			"round": 1
+		},
+		{
+			"wallSeconds": 7.249374685809016,
+			"cpuSeconds": 20.505763,
+			"peakRssKiB": 639128,
+			"summary": {
+				"bytes": 116908985,
+				"dataVersion": "c1c2c99bc2457c63-23ef06775bbb",
+				"incompleteWaysSkipped": 0,
+				"nodes": 2024042,
+				"segments": 2221676,
+				"stations": 525
+			},
+			"normalizedSha256": "4db3d09b2aa0b37f47a42fa89218a53d084bca782412d5d462e05ce697b32971",
+			"binary": "rust-before",
+			"round": 2
+		},
+		{
+			"wallSeconds": 1.1046867622062564,
+			"cpuSeconds": 4.133584,
+			"peakRssKiB": 323120,
+			"summary": {
+				"bytes": 116908985,
+				"dataVersion": "c1c2c99bc2457c63-ac1953ec4a31",
+				"incompleteWaysSkipped": 0,
+				"nodes": 2024042,
+				"segments": 2221676,
+				"stations": 525
+			},
+			"normalizedSha256": "4db3d09b2aa0b37f47a42fa89218a53d084bca782412d5d462e05ce697b32971",
+			"binary": "blood",
+			"round": 2
+		},
+		{
+			"wallSeconds": 1.773082752712071,
+			"cpuSeconds": 9.622415,
+			"peakRssKiB": 349844,
+			"summary": {
+				"bytes": 116908985,
+				"dataVersion": "c1c2c99bc2457c63-c34cb3016469",
+				"incompleteWaysSkipped": 0,
+				"nodes": 2024042,
+				"segments": 2221676,
+				"stations": 525
+			},
+			"normalizedSha256": "4db3d09b2aa0b37f47a42fa89218a53d084bca782412d5d462e05ce697b32971",
+			"binary": "rust-after",
+			"round": 2
+		},
+		{
+			"wallSeconds": 1.0961425537243485,
+			"cpuSeconds": 4.107218,
+			"peakRssKiB": 322288,
+			"summary": {
+				"bytes": 116908985,
+				"dataVersion": "c1c2c99bc2457c63-ac1953ec4a31",
+				"incompleteWaysSkipped": 0,
+				"nodes": 2024042,
+				"segments": 2221676,
+				"stations": 525
+			},
+			"normalizedSha256": "4db3d09b2aa0b37f47a42fa89218a53d084bca782412d5d462e05ce697b32971",
+			"binary": "blood",
+			"round": 3
+		},
+		{
+			"wallSeconds": 6.964848211966455,
+			"cpuSeconds": 19.479713,
+			"peakRssKiB": 643616,
+			"summary": {
+				"bytes": 116908985,
+				"dataVersion": "c1c2c99bc2457c63-23ef06775bbb",
+				"incompleteWaysSkipped": 0,
+				"nodes": 2024042,
+				"segments": 2221676,
+				"stations": 525
+			},
+			"normalizedSha256": "4db3d09b2aa0b37f47a42fa89218a53d084bca782412d5d462e05ce697b32971",
+			"binary": "rust-before",
+			"round": 3
+		},
+		{
+			"wallSeconds": 1.7860377673059702,
+			"cpuSeconds": 9.688551,
+			"peakRssKiB": 353524,
+			"summary": {
+				"bytes": 116908985,
+				"dataVersion": "c1c2c99bc2457c63-c34cb3016469",
+				"incompleteWaysSkipped": 0,
+				"nodes": 2024042,
+				"segments": 2221676,
+				"stations": 525
+			},
+			"normalizedSha256": "4db3d09b2aa0b37f47a42fa89218a53d084bca782412d5d462e05ce697b32971",
+			"binary": "rust-after",
+			"round": 3
+		},
+		{
+			"wallSeconds": 1.0962607664987445,
+			"cpuSeconds": 4.175922,
+			"peakRssKiB": 321384,
+			"summary": {
+				"bytes": 116908985,
+				"dataVersion": "c1c2c99bc2457c63-ac1953ec4a31",
+				"incompleteWaysSkipped": 0,
+				"nodes": 2024042,
+				"segments": 2221676,
+				"stations": 525
+			},
+			"normalizedSha256": "4db3d09b2aa0b37f47a42fa89218a53d084bca782412d5d462e05ce697b32971",
+			"binary": "blood",
+			"round": 4
+		},
+		{
+			"wallSeconds": 1.788892756216228,
+			"cpuSeconds": 9.697544,
+			"peakRssKiB": 360392,
+			"summary": {
+				"bytes": 116908985,
+				"dataVersion": "c1c2c99bc2457c63-c34cb3016469",
+				"incompleteWaysSkipped": 0,
+				"nodes": 2024042,
+				"segments": 2221676,
+				"stations": 525
+			},
+			"normalizedSha256": "4db3d09b2aa0b37f47a42fa89218a53d084bca782412d5d462e05ce697b32971",
+			"binary": "rust-after",
+			"round": 4
+		},
+		{
+			"wallSeconds": 7.006890472024679,
+			"cpuSeconds": 19.699997,
+			"peakRssKiB": 614212,
+			"summary": {
+				"bytes": 116908985,
+				"dataVersion": "c1c2c99bc2457c63-23ef06775bbb",
+				"incompleteWaysSkipped": 0,
+				"nodes": 2024042,
+				"segments": 2221676,
+				"stations": 525
+			},
+			"normalizedSha256": "4db3d09b2aa0b37f47a42fa89218a53d084bca782412d5d462e05ce697b32971",
+			"binary": "rust-before",
+			"round": 4
+		},
+		{
+			"wallSeconds": 1.7822867883369327,
+			"cpuSeconds": 9.595255,
+			"peakRssKiB": 347140,
+			"summary": {
+				"bytes": 116908985,
+				"dataVersion": "c1c2c99bc2457c63-c34cb3016469",
+				"incompleteWaysSkipped": 0,
+				"nodes": 2024042,
+				"segments": 2221676,
+				"stations": 525
+			},
+			"normalizedSha256": "4db3d09b2aa0b37f47a42fa89218a53d084bca782412d5d462e05ce697b32971",
+			"binary": "rust-after",
+			"round": 5
+		},
+		{
+			"wallSeconds": 1.0906144389882684,
+			"cpuSeconds": 4.13091,
+			"peakRssKiB": 329332,
+			"summary": {
+				"bytes": 116908985,
+				"dataVersion": "c1c2c99bc2457c63-ac1953ec4a31",
+				"incompleteWaysSkipped": 0,
+				"nodes": 2024042,
+				"segments": 2221676,
+				"stations": 525
+			},
+			"normalizedSha256": "4db3d09b2aa0b37f47a42fa89218a53d084bca782412d5d462e05ce697b32971",
+			"binary": "blood",
+			"round": 5
+		},
+		{
+			"wallSeconds": 6.971877239644527,
+			"cpuSeconds": 19.408313,
+			"peakRssKiB": 608892,
+			"summary": {
+				"bytes": 116908985,
+				"dataVersion": "c1c2c99bc2457c63-23ef06775bbb",
+				"incompleteWaysSkipped": 0,
+				"nodes": 2024042,
+				"segments": 2221676,
+				"stations": 525
+			},
+			"normalizedSha256": "4db3d09b2aa0b37f47a42fa89218a53d084bca782412d5d462e05ce697b32971",
+			"binary": "rust-before",
+			"round": 5
+		}
+	],
+	"medians": {
+		"rust-before": {
+			"wallSeconds": 6.971877239644527,
+			"cpuSeconds": 19.501431,
+			"peakRssKiB": 614700
+		},
+		"rust-after": {
+			"wallSeconds": 1.7822867883369327,
+			"cpuSeconds": 9.622415,
+			"peakRssKiB": 352136
+		},
+		"blood": {
+			"wallSeconds": 1.0962607664987445,
+			"cpuSeconds": 4.13091,
+			"peakRssKiB": 323120
+		}
+	},
+	"outputDirectory": "/tmp/rust-import-bench-_okix949"
+}
