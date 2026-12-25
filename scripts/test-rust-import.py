@@ -67,7 +67,7 @@ def pbf_blob(kind, payload):
     return struct.pack('>I', len(header)) + header + blob
 
 
-def mixed_pbf():
+def pbf_blocks():
     strings = ['', 'highway', 'footway', 'railway', 'halt', 'access', 'private',
                'type', 'restriction', 'restriction:foot', 'no_entry', 'station', 'outer']
     stringtable = b''.join(field(1, value.encode()) for value in strings)
@@ -117,11 +117,24 @@ def mixed_pbf():
             node(ref + 100, lat, 134010000, ((3, 4),), dense=index % 2 != 0),
             way(ref + 1000, [1, ref]),
         ])
+    return field(1, stringtable), groups
+
+
+def pbf_file(stringtable, blocks, declare_sorted=False):
     header = field(4, b'OsmSchema-V0.6') + field(4, b'DenseNodes')
-    blobs = [pbf_blob('OSMHeader', header)]
-    blobs.extend(pbf_blob('OSMData', field(1, stringtable) + b''.join(field(2, group) for group in block))
-                 for block in groups)
-    return b''.join(blobs)
+    if declare_sorted:
+        header += field(5, b'Sort.Type_then_ID')
+    return b''.join([pbf_blob('OSMHeader', header)] + [
+        pbf_blob('OSMData', stringtable + b''.join(field(2, group) for group in block))
+        for block in blocks])
+
+
+def sorted_blocks(blocks, size):
+    """The same groups ordered nodes, ways, relations, with `size` groups per block so that
+    blocks where one type ends can also hold the next."""
+    # A group's first byte is its first field's key: 1 nodes, 2 dense nodes, 3 ways, 4 relations.
+    groups = sorted((group for block in blocks for group in block), key=lambda group: max(2, group[0] >> 3))
+    return [groups[index:index + size] for index in range(0, len(groups), size)]
 
 
 with tempfile.TemporaryDirectory(prefix='rust-import-test-') as directory:
@@ -145,7 +158,8 @@ with tempfile.TemporaryDirectory(prefix='rust-import-test-') as directory:
     # Mixed blobs, regular/dense nodes, missing dependencies and deterministic
     # input order must match the sequential reference at different thread counts.
     mixed = root / 'mixed.osm.pbf'
-    mixed.write_bytes(mixed_pbf())
+    strings, blocks = pbf_blocks()
+    mixed.write_bytes(pbf_file(strings, blocks))
     importer = fixture['module'].Importer([float(value) for value in BOUNDS])
     importer.apply_file(str(mixed), locations=True)
     # osmpbf ignores unknown blob types; libosmium's reference reader rejects them.
@@ -162,6 +176,32 @@ with tempfile.TemporaryDirectory(prefix='rust-import-test-') as directory:
         if deterministic is None:
             deterministic = mixed_output.read_bytes()
         assert mixed_output.read_bytes() == deterministic
+
+    # Declared type order lets the importer skip blocks. Every split must give the graph a
+    # full scan gives, including blocks shared by two types.
+    ordered = root / 'ordered.osm.pbf'
+    layouts = [sorted_blocks(blocks, size) for size in range(1, 9)]
+    # Empty blocks are valid anywhere and say nothing about which types have started. A run
+    # longer than the rest of the file makes the search start inside it at every position.
+    layouts.extend(layout[:at] + [[]] * (len(layout) + 1) + layout[at:]
+                   for layout in layouts[1:8:3] for at in range(len(layout) + 1))
+    for layout in layouts:
+        graphs = []
+        for declared in [False, True]:
+            ordered.write_bytes(pbf_file(strings, layout, declared))
+            result = build(ordered, root / 'ordered.json')
+            assert result.returncode == 0, result.stderr
+            graphs.append(json.loads((root / 'ordered.json').read_text()))
+            assert json.loads(result.stdout)['incompleteWaysSkipped'] == 1
+        importer = fixture['module'].Importer([float(value) for value in BOUNDS])
+        importer.apply_file(str(ordered), locations=True)
+        assert graphs[1] == importer.graph('fixture', graphs[1]['dataVersion'])
+        assert graphs[0] | {'dataVersion': ''} == graphs[1] | {'dataVersion': ''}
+    # A false declaration must fail instead of dropping elements.
+    ordered.write_bytes(pbf_file(strings, blocks, True))
+    result = build(ordered, root / 'unordered.json')
+    assert result.returncode != 0 and 'out of order' in result.stderr, result
+    assert not (root / 'unordered.json').exists()
 
     # Failures must preserve both the PBF and the previously published graph.
     published = output.read_bytes()
@@ -230,4 +270,4 @@ with tempfile.TemporaryDirectory(prefix='rust-import-test-') as directory:
     assert final['region'] in regions and len(final['edges']) == 49_999
     assert not list(root.glob('*.tmp'))
 
-print('Rust PBF parity, mixed blobs, deterministic parallel decoding, path safety, graph validation and concurrent publication checks passed.')
+print('Rust PBF parity, mixed and sorted blobs, deterministic parallel decoding, path safety, graph validation and concurrent publication checks passed.')

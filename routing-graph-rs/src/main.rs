@@ -1,15 +1,16 @@
 use osmpbf::elements::RelMemberType;
-use osmpbf::{Blob, BlobDecode, BlobReader, ByteOffset, Element, PrimitiveBlock};
+use osmpbf::{BlobReader, BlobType, ByteOffset, PrimitiveBlock};
 use rayon::prelude::*;
 use serde::{Serialize, Serializer};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
+use std::io::{BufReader, BufWriter, ErrorKind, Read, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 type Point = [f64; 2];
+type Result<T, E = Box<dyn Error + Send + Sync>> = std::result::Result<T, E>;
 
 #[derive(Default)]
 struct Tags<'a> {
@@ -173,7 +174,7 @@ struct Bounds {
 }
 
 impl Bounds {
-    fn new(original: [f64; 4]) -> Result<Self, Box<dyn Error>> {
+    fn new(original: [f64; 4]) -> Result<Self> {
         let [west, south, east, north] = original;
         if !original.iter().all(|n| n.is_finite())
             || !(-180.0..=180.0).contains(&west)
@@ -203,24 +204,55 @@ fn valid([lat, lon]: Point) -> bool {
     lat.is_finite() && lon.is_finite() && lat.abs() <= 90.0 && lon.abs() <= 180.0
 }
 
-fn center(points: impl IntoIterator<Item = Point>) -> Option<Point> {
-    let mut min_lat = f64::INFINITY;
-    let mut max_lat = f64::NEG_INFINITY;
-    let mut min_lon = f64::INFINITY;
-    let mut max_lon = f64::NEG_INFINITY;
-    for [lat, lon] in points {
-        min_lat = min_lat.min(lat);
-        max_lat = max_lat.max(lat);
-        min_lon = min_lon.min(lon);
-        max_lon = max_lon.max(lon);
+/// OSM's own fixed-point coordinates: [latitude, longitude] in 1e-7 degrees.
+type Spot = [i32; 2];
+
+/// Marks a referenced node the file does not contain; no valid latitude is this low.
+const MISSING: Spot = [i32::MIN, 0];
+
+fn degrees([lat, lon]: Spot) -> Point {
+    [lat as f64 / 1e7, lon as f64 / 1e7]
+}
+
+/// Bounding box whose center stands for a station way or relation.
+#[derive(Clone, Copy)]
+struct Extent {
+    min: Point,
+    max: Point,
+}
+
+impl Extent {
+    const EMPTY: Self = Self {
+        min: [f64::INFINITY; 2],
+        max: [f64::NEG_INFINITY; 2],
+    };
+
+    fn add(&mut self, [lat, lon]: Point) {
+        self.min = [self.min[0].min(lat), self.min[1].min(lon)];
+        self.max = [self.max[0].max(lat), self.max[1].max(lon)];
     }
-    (min_lat != f64::INFINITY).then_some([(min_lat + max_lat) / 2.0, (min_lon + max_lon) / 2.0])
+
+    fn center(&self) -> Option<Point> {
+        (self.min[0] <= self.max[0]).then(|| {
+            [
+                (self.min[0] + self.max[0]) / 2.0,
+                (self.min[1] + self.max[1]) / 2.0,
+            ]
+        })
+    }
 }
 
 struct Way {
     id: i64,
     direction: u8,
     station: bool,
+    /// Number of consecutive entries this way owns in its block's `refs`.
+    refs: usize,
+}
+
+/// Ways kept from one block, with their node ids stored back to back.
+struct WayBlock {
+    ways: Vec<Way>,
     refs: Vec<i64>,
 }
 
@@ -250,7 +282,7 @@ struct Graph<'a> {
 impl Graph<'_> {
     // Keep these limits aligned with WalkingGraph in src/lib/server/routing/graph.ts.
     // Validate before publication so unsupported data cannot replace a working graph.
-    fn validate(&self) -> Result<(), Box<dyn Error>> {
+    fn validate(&self) -> Result<()> {
         if self.edges.is_empty() {
             return Err("No walkable edges found in this region".into());
         }
@@ -281,307 +313,437 @@ impl Graph<'_> {
     }
 }
 
-fn read_blocks(
-    blobs: impl Iterator<Item = osmpbf::Result<Blob>>,
-    pool: &rayon::ThreadPool,
-    visit: impl FnMut(ByteOffset, PrimitiveBlock) -> Result<(), Box<dyn Error>>,
-) -> Result<(), Box<dyn Error>> {
-    map_blocks(blobs, pool, |block| block, visit)
+/// Blobs holding each element type, in file order. A block may mix types, so a blob can be
+/// listed more than once.
+#[derive(Default)]
+struct Sections {
+    sorted: bool,
+    nodes: Vec<ByteOffset>,
+    ways: Vec<ByteOffset>,
+    relations: Vec<ByteOffset>,
 }
 
-// Eight blobs bound work in flight, not bytes; use a byte budget if large blobs
-// cause pressure. Mapping runs on workers; indexed collection and serial visits
-// preserve PBF order and routing tie-breaks without locking the importer state.
-fn map_blocks<T: Send>(
-    mut blobs: impl Iterator<Item = osmpbf::Result<Blob>>,
-    pool: &rayon::ThreadPool,
-    map: impl Fn(PrimitiveBlock) -> T + Sync,
-    mut visit: impl FnMut(ByteOffset, T) -> Result<(), Box<dyn Error>>,
-) -> Result<(), Box<dyn Error>> {
-    loop {
-        let batch = blobs.by_ref().take(8).collect::<osmpbf::Result<Vec<_>>>()?;
-        if batch.is_empty() {
-            return Ok(());
+#[derive(Clone, Copy)]
+struct Kinds {
+    nodes: bool,
+    ways: bool,
+    relations: bool,
+}
+
+impl Kinds {
+    fn of(block: &PrimitiveBlock) -> Self {
+        let mut kinds = Self {
+            nodes: false,
+            ways: false,
+            relations: false,
+        };
+        for group in block.groups() {
+            kinds.nodes |= group.nodes().len() > 0 || group.dense_nodes().len() > 0;
+            kinds.ways |= group.ways().len() > 0;
+            kinds.relations |= group.relations().len() > 0;
         }
-        let decoded: Vec<osmpbf::Result<Option<T>>> = pool.install(|| {
-            batch
-                .par_iter()
-                .map(|blob| {
-                    Ok(match blob.decode()? {
-                        BlobDecode::OsmData(block) => Some(map(block)),
-                        _ => None,
-                    })
-                })
-                .collect()
-        });
-        for (blob, block) in batch.into_iter().zip(decoded) {
-            if let Some(block) = block? {
-                visit(blob.offset().ok_or("Missing PBF block offset")?, block)?;
-            }
-        }
+        kinds
     }
 }
 
+/// Decodes blobs on the pool's threads, one per thread at a time, and returns the results in
+/// file order, which decides node numbering and so routing tie-breaks.
+fn map_blobs<T: Send>(
+    input: &Path,
+    pool: &rayon::ThreadPool,
+    offsets: &[ByteOffset],
+    map: impl Fn(usize, PrimitiveBlock) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    pool.install(|| {
+        offsets
+            .par_iter()
+            .enumerate()
+            .with_max_len(1)
+            .map_init(
+                || BlobReader::seekable_from_path(input),
+                |reader, (index, &offset)| {
+                    let reader = reader.as_mut().map_err(|error| error.to_string())?;
+                    map(index, reader.blob_from_offset(offset)?.to_primitiveblock()?)
+                },
+            )
+            .collect()
+    })
+}
+
+/// Sorts blobs by the elements they hold. Files declaring `Sort.Type_then_ID`, like Geofabrik's,
+/// need only a few probes. Any other file needs a full scan: nothing outside a compressed block
+/// says what it holds.
+fn sections(input: &Path, pool: &rayon::ThreadPool) -> Result<Sections> {
+    let mut reader = BlobReader::seekable_from_path(input)?;
+    let mut headers = Vec::new();
+    let mut blobs = Vec::new();
+    while let Some(header) = reader.next_header_skip_blob() {
+        let (header, offset) = header?;
+        let offset = offset.ok_or("Missing PBF block offset")?;
+        match header.blob_type() {
+            BlobType::OsmHeader => headers.push(offset),
+            BlobType::OsmData => blobs.push(offset),
+            BlobType::Unknown(_) => {}
+        }
+    }
+    // Skipping seeks past a blob without reading it, so a truncated one looks like the end.
+    if reader.seek_raw(SeekFrom::Current(0))? != fs::metadata(input)?.len() {
+        return Err("Truncated PBF file".into());
+    }
+    let mut result = Sections::default();
+    for offset in headers {
+        let header = reader.blob_from_offset(offset)?.to_headerblock()?;
+        result.sorted = header
+            .optional_features()
+            .iter()
+            .any(|feature| feature == "Sort.Type_then_ID");
+    }
+    if result.sorted {
+        // First blob whose block matches, given that all later non-empty ones match too. An empty
+        // block says nothing about which types have started, so judge by the next one that does.
+        let mut first = |mut low: usize, matches: fn(Kinds) -> bool| -> Result<usize> {
+            let mut high = blobs.len();
+            let mut found = high;
+            while low < high {
+                let middle = low + (high - low) / 2;
+                let mut probe = middle;
+                let kinds = loop {
+                    if probe == high {
+                        break None;
+                    }
+                    let block = reader.blob_from_offset(blobs[probe])?.to_primitiveblock()?;
+                    let kinds = Kinds::of(&block);
+                    if kinds.nodes || kinds.ways || kinds.relations {
+                        break Some(kinds);
+                    }
+                    probe += 1;
+                };
+                match kinds {
+                    Some(kinds) if !matches(kinds) => low = probe + 1,
+                    Some(_) => (high, found) = (middle, probe),
+                    None => high = middle,
+                }
+            }
+            Ok(found)
+        };
+        let ways = first(0, |kinds| kinds.ways || kinds.relations)?;
+        let relations = first(ways, |kinds| kinds.relations)?;
+        // The block where one type ends may also hold the next.
+        let last = blobs.len();
+        result.nodes = blobs[..last.min(ways + 1)].to_vec();
+        result.ways = blobs[ways..last.min(relations + 1)].to_vec();
+        result.relations = blobs[relations..].to_vec();
+    } else {
+        let kinds = map_blobs(input, pool, &blobs, |_, block| Ok(Kinds::of(&block)))?;
+        for (&offset, kinds) in blobs.iter().zip(kinds) {
+            if kinds.nodes {
+                result.nodes.push(offset);
+            }
+            if kinds.ways {
+                result.ways.push(offset);
+            }
+            if kinds.relations {
+                result.relations.push(offset);
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// A file that breaks its promised order would silently lose elements. In a pass over `count`
+/// blocks, `earlier` types may only share the first block and `later` types only the last.
+fn check_order(index: usize, count: usize, earlier: bool, later: bool) -> Result<()> {
+    if (earlier && index != 0) || (later && index + 1 != count) {
+        return Err("PBF elements are out of order in a file declared sorted".into());
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct RelationBlock {
+    /// Members of each station relation.
+    stations: Vec<Vec<(RelMemberType, i64)>>,
+    excluded_ways: Vec<i64>,
+}
+
+struct NodeHit {
+    index: u32,
+    spot: Spot,
+    blocked: bool,
+}
+
+/// Finds `id` in the sorted `ids`, starting where the previous lookup ended: blocks list nodes
+/// in id order, so it is usually a step away. Any other order is still answered correctly.
+fn seek(ids: &[i64], cursor: &mut usize, id: i64) -> Option<usize> {
+    if *cursor > 0 && ids[*cursor - 1] >= id {
+        *cursor = ids.partition_point(|&other| other < id);
+    }
+    let rest = &ids[*cursor..];
+    *cursor += match rest.iter().take(16).position(|&other| other >= id) {
+        Some(steps) => steps,
+        None => rest.partition_point(|&other| other < id),
+    };
+    (ids.get(*cursor) == Some(&id)).then_some(*cursor)
+}
+
 struct Import {
-    graph_nodes: HashMap<i64, Point>,
-    blocked: HashSet<i64>,
-    ways: Vec<Way>,
+    /// Sorted ids of all referenced nodes. Other node data is stored by position in this list,
+    /// which replaces hash lookups with array indexing.
+    ids: Vec<i64>,
+    spots: Vec<Spot>,
+    blocked: Vec<bool>,
+    ways: Vec<WayBlock>,
     station_nodes: Vec<Point>,
-    relation_points: Vec<Vec<Point>>,
-    node_members: HashMap<i64, Vec<usize>>,
+    station_relations: usize,
+    node_members: Vec<(i64, usize)>,
     way_members: HashMap<i64, Vec<usize>>,
     excluded_ways: HashSet<i64>,
 }
 
 impl Import {
-    fn read(input: &Path, bounds: Bounds) -> Result<Self, Box<dyn Error>> {
-        let mut result = Self {
-            graph_nodes: HashMap::new(),
-            blocked: HashSet::new(),
-            ways: Vec::new(),
-            station_nodes: Vec::new(),
-            relation_points: Vec::new(),
-            node_members: HashMap::new(),
-            way_members: HashMap::new(),
-            excluded_ways: HashSet::new(),
-        };
-
-        // Eight concurrent blobs is also the batch limit. Respect Rayon's standard
-        // override for smaller machines and single-thread regression measurements.
-        let threads = std::env::var("RAYON_NUM_THREADS")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get().min(8)));
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()?;
-        let mut reader = BlobReader::from_path(input)?;
-        let mut way_offsets = Vec::new();
-        let mut node_offsets = Vec::new();
+    fn read(input: &Path, bounds: Bounds, pool: &rayon::ThreadPool) -> Result<Self> {
+        let sections = sections(input, pool)?;
+        let sorted = sections.sorted;
 
         // Relations precede way selection so untagged station members survive.
-        // Index all element types in each block, including mixed-type blocks.
-        read_blocks(reader.by_ref(), &pool, |offset, block| {
-            let mut has_ways = false;
-            let mut has_nodes = false;
-            for group in block.groups() {
-                has_ways |= group.ways().next().is_some();
-                has_nodes |= group.nodes().next().is_some() || group.dense_nodes().next().is_some();
-                for relation in group.relations() {
-                    let tags = Tags::read(relation.tags());
-                    if station(&tags) {
-                        let index = result.relation_points.len();
-                        result.relation_points.push(Vec::new());
-                        for member in relation.members() {
-                            match member.member_type {
-                                RelMemberType::Node => result
-                                    .node_members
-                                    .entry(member.member_id)
-                                    .or_default()
-                                    .push(index),
-                                RelMemberType::Way => result
-                                    .way_members
-                                    .entry(member.member_id)
-                                    .or_default()
-                                    .push(index),
-                                RelMemberType::Relation => {}
-                            }
-                        }
-                    }
-                    if tags.relation_type == Some("restriction:foot")
-                        || present(tags.restriction_foot)
-                        || present(tags.restriction_foot_conditional)
-                    {
-                        for member in relation.members() {
-                            if member.member_type == RelMemberType::Way {
-                                result.excluded_ways.insert(member.member_id);
-                            }
-                        }
-                    }
+        let count = sections.relations.len();
+        let relations = map_blobs(input, pool, &sections.relations, |index, block| {
+            if sorted {
+                let kinds = Kinds::of(&block);
+                check_order(index, count, kinds.nodes || kinds.ways, false)?;
+            }
+            let mut result = RelationBlock::default();
+            for relation in block.groups().flat_map(|group| group.relations()) {
+                let tags = Tags::read(relation.tags());
+                if station(&tags) {
+                    result.stations.push(
+                        relation
+                            .members()
+                            .map(|member| (member.member_type, member.member_id))
+                            .collect(),
+                    );
+                }
+                if tags.relation_type == Some("restriction:foot")
+                    || present(tags.restriction_foot)
+                    || present(tags.restriction_foot_conditional)
+                {
+                    result.excluded_ways.extend(
+                        relation
+                            .members()
+                            .filter(|member| member.member_type == RelMemberType::Way)
+                            .map(|member| member.member_id),
+                    );
                 }
             }
-            if has_ways {
-                way_offsets.push(offset);
+            Ok(result)
+        })?;
+        let mut station_relations = 0;
+        let mut node_members = Vec::new();
+        let mut way_members: HashMap<i64, Vec<usize>> = HashMap::new();
+        let mut excluded_ways = HashSet::new();
+        for block in relations {
+            excluded_ways.extend(block.excluded_ways);
+            for members in block.stations {
+                for (member_type, id) in members {
+                    match member_type {
+                        RelMemberType::Node => node_members.push((id, station_relations)),
+                        RelMemberType::Way => {
+                            way_members.entry(id).or_default().push(station_relations)
+                        }
+                        RelMemberType::Relation => {}
+                    }
+                }
+                station_relations += 1;
             }
-            if has_nodes {
-                node_offsets.push(offset);
+        }
+
+        let count = sections.ways.len();
+        let ways = map_blobs(input, pool, &sections.ways, |index, block| {
+            if sorted {
+                let kinds = Kinds::of(&block);
+                check_order(index, count, kinds.nodes, kinds.relations)?;
             }
-            Ok(())
+            let mut result = WayBlock {
+                ways: Vec::new(),
+                refs: Vec::new(),
+            };
+            for way in block.groups().flat_map(|group| group.ways()) {
+                let tags = Tags::read(way.tags());
+                let direction = flags(&tags);
+                let is_station = station(&tags);
+                if direction == 0 && !is_station && !way_members.contains_key(&way.id()) {
+                    continue;
+                }
+                let start = result.refs.len();
+                result.refs.extend(way.refs());
+                result.ways.push(Way {
+                    id: way.id(),
+                    direction,
+                    station: is_station,
+                    refs: result.refs.len() - start,
+                });
+            }
+            Ok(result)
         })?;
 
-        let mut needed = HashSet::new();
-        needed.extend(result.node_members.keys().copied());
-        read_blocks(
-            way_offsets
-                .into_iter()
-                .map(|offset| reader.blob_from_offset(offset)),
-            &pool,
-            |_, block| {
-                for group in block.groups() {
-                    for way in group.ways() {
-                        let tags = Tags::read(way.tags());
-                        let direction = flags(&tags);
-                        let is_station = station(&tags);
-                        if direction == 0
-                            && !is_station
-                            && !result.way_members.contains_key(&way.id())
-                        {
-                            continue;
-                        }
-                        let refs: Vec<_> = way.refs().collect();
-                        needed.extend(refs.iter().copied());
-                        result.ways.push(Way {
-                            id: way.id(),
-                            direction,
-                            station: is_station,
-                            refs,
-                        });
-                    }
-                }
-                Ok(())
-            },
-        )?;
+        let mut ids = Vec::with_capacity(
+            node_members.len() + ways.iter().map(|block| block.refs.len()).sum::<usize>(),
+        );
+        ids.extend(node_members.iter().map(|&(id, _)| id));
+        for block in &ways {
+            ids.extend_from_slice(&block.refs);
+        }
+        pool.install(|| ids.par_sort_unstable());
+        ids.dedup();
+        ids.shrink_to_fit();
+        if ids.len() >= UNNUMBERED as usize {
+            return Err("Too many nodes".into());
+        }
 
         // Scan every node block, not just way dependencies: standalone stations
-        // also contribute to scoring. Parse each block on a decoding worker,
-        // sharing only the immutable dependency set. Merge owned results serially
-        // in PBF order, including regular-then-dense order within each group.
-        map_blocks(
-            node_offsets
-                .into_iter()
-                .map(|offset| reader.blob_from_offset(offset)),
-            &pool,
-            |block| {
-                let mut nodes = Vec::new();
-                let mut stations = Vec::new();
-                for group in block.groups() {
-                    for element in group
-                        .nodes()
-                        .map(Element::Node)
-                        .chain(group.dense_nodes().map(Element::DenseNode))
-                    {
-                        let (id, point, tags) = match element {
-                            Element::Node(node) => (
-                                node.id(),
-                                [
-                                    node.decimicro_lat() as f64 / 1e7,
-                                    node.decimicro_lon() as f64 / 1e7,
-                                ],
-                                Tags::read(node.tags()),
-                            ),
-                            Element::DenseNode(node) => (
-                                node.id(),
-                                [
-                                    node.decimicro_lat() as f64 / 1e7,
-                                    node.decimicro_lon() as f64 / 1e7,
-                                ],
-                                Tags::read(node.tags()),
-                            ),
-                            _ => unreachable!(),
-                        };
-                        if needed.contains(&id) {
-                            nodes.push((id, point, blocked(&tags)));
-                        }
-                        if valid(point) && station(&tags) && bounds.contains(point) {
-                            stations.push(point);
-                        }
-                    }
+        // also contribute to scoring.
+        let count = sections.nodes.len();
+        let nodes = map_blobs(input, pool, &sections.nodes, |index, block| {
+            if sorted {
+                let kinds = Kinds::of(&block);
+                check_order(index, count, false, kinds.ways || kinds.relations)?;
+            }
+            let mut hits = Vec::new();
+            let mut stations = Vec::new();
+            let mut cursor = 0;
+            let mut visit = |id, spot: Spot, tags: Tags| {
+                if let Some(index) = seek(&ids, &mut cursor, id) {
+                    hits.push(NodeHit {
+                        index: index as u32,
+                        spot,
+                        blocked: blocked(&tags),
+                    });
                 }
-                (nodes, stations)
-            },
-            |_, (nodes, stations)| {
-                for (id, point, is_blocked) in nodes {
-                    if is_blocked {
-                        result.blocked.insert(id);
-                    }
-                    if valid(point) {
-                        result.graph_nodes.insert(id, point);
-                    }
+                let point = degrees(spot);
+                if station(&tags) && valid(point) && bounds.contains(point) {
+                    stations.push(point);
                 }
-                result.station_nodes.extend(stations);
-                Ok(())
-            },
-        )?;
-        Ok(result)
+            };
+            for group in block.groups() {
+                for node in group.nodes() {
+                    let spot = [node.decimicro_lat(), node.decimicro_lon()];
+                    visit(node.id(), spot, Tags::read(node.tags()));
+                }
+                for node in group.dense_nodes() {
+                    let spot = [node.decimicro_lat(), node.decimicro_lon()];
+                    visit(node.id(), spot, Tags::read(node.tags()));
+                }
+            }
+            Ok((hits, stations))
+        })?;
+        let mut spots = vec![MISSING; ids.len()];
+        let mut blocked = vec![false; ids.len()];
+        let mut station_nodes = Vec::new();
+        for (hits, stations) in nodes {
+            for hit in hits {
+                blocked[hit.index as usize] |= hit.blocked;
+                if valid(degrees(hit.spot)) {
+                    spots[hit.index as usize] = hit.spot;
+                }
+            }
+            station_nodes.extend(stations);
+        }
+        Ok(Self {
+            ids,
+            spots,
+            blocked,
+            ways,
+            station_nodes,
+            station_relations,
+            node_members,
+            way_members,
+            excluded_ways,
+        })
     }
 
-    fn graph<'a>(self, bounds: Bounds, region: &'a str, version: &'a str) -> (Graph<'a>, usize) {
+    fn graph<'a>(
+        self,
+        bounds: Bounds,
+        region: &'a str,
+        version: &'a str,
+        pool: &rayon::ThreadPool,
+    ) -> (Graph<'a>, usize) {
+        let position = |id: i64| self.ids.partition_point(|&other| other < id);
+        let positions: Vec<Vec<u32>> = pool.install(|| {
+            self.ways
+                .par_iter()
+                .map(|block| block.refs.iter().map(|&id| position(id) as u32).collect())
+                .collect()
+        });
+        let point = |index: usize| {
+            let spot = self.spots[index];
+            (spot != MISSING).then(|| degrees(spot))
+        };
         let mut stations = self.station_nodes;
-        let mut relation_points = self.relation_points;
+        let mut relations = vec![Extent::EMPTY; self.station_relations];
         let mut nodes = Vec::new();
         let mut edges = Vec::new();
-        let mut indexes = HashMap::new();
+        // Output index of each node, assigned at its first use by an edge.
+        let mut numbers = vec![UNNUMBERED; self.ids.len()];
+        let mut number = |index: usize| {
+            if numbers[index] == UNNUMBERED {
+                numbers[index] = nodes.len() as u32;
+                nodes.push(degrees(self.spots[index]));
+            }
+            numbers[index]
+        };
         let mut incomplete = 0;
-        for way in self.ways {
-            let valid_refs: Vec<_> = way
-                .refs
-                .iter()
-                .filter_map(|id| self.graph_nodes.get(id).map(|point| (*id, *point)))
-                .collect();
-            if !valid_refs.is_empty() && (way.station || self.way_members.contains_key(&way.id)) {
-                if way.station {
-                    let point = center(valid_refs.iter().map(|(_, point)| *point)).unwrap();
-                    if bounds.contains(point) {
-                        stations.push(point);
+        for (block, positions) in self.ways.iter().zip(&positions) {
+            let mut rest = positions.as_slice();
+            for way in &block.ways {
+                let (refs, tail) = rest.split_at(way.refs);
+                rest = tail;
+                let refs = refs.iter().map(|&index| index as usize);
+                let members = self.way_members.get(&way.id);
+                if way.station || members.is_some() {
+                    let mut extent = Extent::EMPTY;
+                    for point in refs.clone().filter_map(point) {
+                        extent.add(point);
+                        for &relation in members.into_iter().flatten() {
+                            relations[relation].add(point);
+                        }
+                    }
+                    if way.station {
+                        stations.extend(extent.center().filter(|&point| bounds.contains(point)));
                     }
                 }
-                if let Some(members) = self.way_members.get(&way.id) {
-                    for &index in members {
-                        relation_points[index].extend(valid_refs.iter().map(|(_, point)| *point));
-                    }
+                if way.direction == 0 {
+                    continue;
                 }
-            }
-            if way.direction == 0 {
-                continue;
-            }
-            if valid_refs.len() != way.refs.len() {
-                incomplete += 1;
-                continue;
-            }
-            if !valid_refs.iter().any(|(_, point)| bounds.contains(*point))
-                || self.excluded_ways.contains(&way.id)
-            {
-                continue;
-            }
-            for pair in valid_refs.windows(2) {
-                let [(from_id, from), (to_id, to)] = [pair[0], pair[1]];
-                if self.blocked.contains(&from_id)
-                    || self.blocked.contains(&to_id)
-                    || from_id == to_id
-                    || from == to
+                if refs.clone().any(|index| point(index).is_none()) {
+                    incomplete += 1;
+                    continue;
+                }
+                if !refs.clone().filter_map(point).any(|p| bounds.contains(p))
+                    || self.excluded_ways.contains(&way.id)
                 {
                     continue;
                 }
-                let mut index = |id, point| match indexes.entry(id) {
-                    Entry::Occupied(entry) => *entry.get(),
-                    Entry::Vacant(entry) => {
-                        let index = nodes.len() as u32;
-                        nodes.push(point);
-                        *entry.insert(index)
+                for (from, to) in refs.clone().zip(refs.skip(1)) {
+                    if self.blocked[from] || self.blocked[to] || self.spots[from] == self.spots[to]
+                    {
+                        continue;
                     }
-                };
-                edges.push(Edge(
-                    index(from_id, from),
-                    index(to_id, to),
-                    WayId(way.id),
-                    way.direction,
-                ));
-            }
-        }
-        for (id, members) in self.node_members {
-            if let Some(&point) = self.graph_nodes.get(&id) {
-                for index in members {
-                    relation_points[index].push(point);
+                    edges.push(Edge(number(from), number(to), WayId(way.id), way.direction));
                 }
             }
         }
-        for points in relation_points {
-            if let Some(point) = center(points)
-                && bounds.contains(point)
-            {
-                stations.push(point);
+        for (id, relation) in self.node_members {
+            if let Some(point) = point(position(id)) {
+                relations[relation].add(point);
             }
         }
+        stations.extend(
+            relations
+                .iter()
+                .filter_map(Extent::center)
+                .filter(|&point| bounds.contains(point)),
+        );
         (
             Graph {
                 version: 1,
@@ -597,6 +759,21 @@ impl Import {
     }
 }
 
+/// Marks a node no edge has used yet.
+const UNNUMBERED: u32 = u32::MAX;
+
+/// Eight workers by default: each holds a decoded block in memory. Respects Rayon's standard
+/// override for smaller machines and single-thread regression measurements.
+fn thread_pool() -> Result<rayon::ThreadPool> {
+    let threads = std::env::var("RAYON_NUM_THREADS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get().min(8)));
+    Ok(rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()?)
+}
+
 struct Args {
     input: PathBuf,
     output: PathBuf,
@@ -604,7 +781,7 @@ struct Args {
     bounds: Bounds,
 }
 
-fn args() -> Result<Args, Box<dyn Error>> {
+fn args() -> Result<Args> {
     let mut args = std::env::args().skip(1);
     let input = PathBuf::from(args.next().ok_or("Expected input.osm.pbf")?);
     let output = PathBuf::from(args.next().ok_or("Expected output.json")?);
@@ -633,7 +810,7 @@ fn args() -> Result<Args, Box<dyn Error>> {
     })
 }
 
-fn digest(input: &Path) -> Result<String, Box<dyn Error>> {
+fn digest(input: &Path) -> Result<String> {
     let mut source = BufReader::new(File::open(input)?);
     let mut hash = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
@@ -647,7 +824,7 @@ fn digest(input: &Path) -> Result<String, Box<dyn Error>> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-fn validate_paths(input: &Path, output: &Path) -> Result<(), Box<dyn Error>> {
+fn validate_paths(input: &Path, output: &Path) -> Result<()> {
     let input = fs::canonicalize(input)?;
     let output = match fs::canonicalize(output) {
         Ok(path) => path,
@@ -669,7 +846,7 @@ fn validate_paths(input: &Path, output: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn write_graph(path: &Path, graph: &Graph<'_>) -> Result<u64, Box<dyn Error>> {
+fn write_graph(path: &Path, graph: &Graph<'_>) -> Result<u64> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -704,7 +881,7 @@ fn write_graph(path: &Path, graph: &Graph<'_>) -> Result<u64, Box<dyn Error>> {
     result
 }
 
-fn run() -> Result<(), Box<dyn Error>> {
+fn run() -> Result<()> {
     let args = args()?;
     if args
         .input
@@ -714,11 +891,15 @@ fn run() -> Result<(), Box<dyn Error>> {
         return Err("Rust graph builder accepts OSM PBF input only".into());
     }
     validate_paths(&args.input, &args.output)?;
-    let source_hash = digest(&args.input)?;
+    let pool = thread_pool()?;
+    let (source_hash, imported) = pool.join(
+        || digest(&args.input),
+        || Import::read(&args.input, args.bounds, &pool),
+    );
+    let (source_hash, imported) = (source_hash?, imported?);
     let policy_hash = format!("{:x}", Sha256::digest(include_bytes!("main.rs")));
     let version = format!("{}-{}", &source_hash[..16], &policy_hash[..12]);
-    let imported = Import::read(&args.input, args.bounds)?;
-    let (graph, incomplete) = imported.graph(args.bounds, &args.region, &version);
+    let (graph, incomplete) = imported.graph(args.bounds, &args.region, &version, &pool);
     graph.validate()?;
     let bytes = write_graph(&args.output, &graph)?;
     println!(
@@ -789,25 +970,33 @@ mod tests {
     #[test]
     fn station_relation_includes_untagged_way_and_node_members() {
         let importer = Import {
-            graph_nodes: HashMap::from([(1, [52.5, 13.4]), (2, [52.6, 13.6]), (3, [52.7, 13.7])]),
-            blocked: HashSet::new(),
-            ways: vec![
-                Way {
-                    id: 10,
-                    direction: 0,
-                    station: false,
-                    refs: vec![1, 2],
-                },
-                Way {
-                    id: 11,
-                    direction: 3,
-                    station: false,
-                    refs: vec![1, 3],
-                },
+            ids: vec![1, 2, 3],
+            spots: vec![
+                [525000000, 134000000],
+                [526000000, 136000000],
+                [527000000, 137000000],
             ],
+            blocked: vec![false; 3],
+            ways: vec![WayBlock {
+                ways: vec![
+                    Way {
+                        id: 10,
+                        direction: 0,
+                        station: false,
+                        refs: 2,
+                    },
+                    Way {
+                        id: 11,
+                        direction: 3,
+                        station: false,
+                        refs: 2,
+                    },
+                ],
+                refs: vec![1, 2, 1, 3],
+            }],
             station_nodes: Vec::new(),
-            relation_points: vec![Vec::new()],
-            node_members: HashMap::from([(3, vec![0])]),
+            station_relations: 1,
+            node_members: vec![(3, 0)],
             way_members: HashMap::from([(10, vec![0])]),
             excluded_ways: HashSet::new(),
         };
@@ -815,11 +1004,21 @@ mod tests {
             Bounds::new([13.0, 52.0, 14.0, 53.0]).unwrap(),
             "fixture",
             "fixture",
+            &thread_pool().unwrap(),
         );
         assert_eq!(incomplete, 0);
         assert_eq!(graph.edges.len(), 1);
         assert_eq!(graph.stations.len(), 1);
         assert!((graph.stations[0][0] - 52.6).abs() < 1e-10);
         assert!((graph.stations[0][1] - 13.55).abs() < 1e-10);
+    }
+
+    #[test]
+    fn seek_finds_ids_in_any_order() {
+        let ids: Vec<i64> = (0..100).map(|n| n * 3 - 30).collect();
+        let mut cursor = 0;
+        for id in [0, 1, 3, 270, -30, -31, 267, 268, 269, 3, 1000, -30, 27, 27] {
+            assert_eq!(seek(&ids, &mut cursor, id), ids.binary_search(&id).ok());
+        }
     }
 }
