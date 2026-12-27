@@ -1,8 +1,8 @@
 # Blood graph builder
 
-This is an **experimental** port of `routing-graph-rs` to [Blood](https://github.com/anomalyco/blood) 0.0.23. It is not used in deployment: Blood is pre-alpha and its own README warns against production use. It uses the same algorithm as the Rust importer.
+This is an **experimental** port of `routing-graph-rs` to [Blood](https://github.com/anomalyco/blood) 0.0.25. It is not used in deployment: Blood is pre-alpha and its own README warns against production use. It uses the same algorithm as the Rust importer.
 
-Measured on a Ryzen 5 PRO 5650G, Rust 1.98.0, Geofabrik `brandenburg-261201.osm.pbf` (298,100,158 bytes; SHA-256 `c1c2c99bc2457c63e1a29381d8fd738cce1addd950448f21abb69a07ed302e24`). One warm-up and five measured runs each in rotating order, eight workers, warm cache, output on tmpfs.
+The benchmarks below used Rust 1.98.0 and Blood 0.0.23 on a Ryzen 5 PRO 5650G. Input: Geofabrik `brandenburg-261201.osm.pbf` (298,100,158 bytes; SHA-256 `c1c2c99bc2457c63e1a29381d8fd738cce1addd950448f21abb69a07ed302e24`). One warm-up and five measured runs each in rotating order, eight workers, warm cache, output on tmpfs.
 
 | Median of 5 runs | Rust before (`3c81048`) | Rust now    | Blood       |
 | ---------------- | ----------------------- | ----------- | ----------- |
@@ -16,7 +16,7 @@ With four threads, medians of three runs were 7.882 s for Rust before, 2.294 s f
 
 Both Rust versions, Blood and the Python importer produced the same graph apart from `dataVersion`'s policy suffix: 2,024,042 nodes, 2,221,676 segments, 525 stations, zero incomplete ways, 116,908,985 bytes. Raw samples: [`benchmarks/graph-builders-2026-12-25.json`](../benchmarks/graph-builders-2026-12-25.json).
 
-To build the Blood port, install Blood 0.0.23 and Clang 16 or newer:
+To build the Blood port, install Blood 0.0.25 and Clang 16 or newer:
 
 ```bash
 cd routing-graph-blood
