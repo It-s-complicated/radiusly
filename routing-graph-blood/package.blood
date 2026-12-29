@@ -2,6 +2,6 @@ Package {
     name: "routing_graph"
     version: "0.1.0"
     entry: "routing_graph.main"
-    toolchain: "0.0.25"
+    toolchain: "0.0.26"
     caps: [.Env, .Fs, .Process, .Scheduler, .Stdio]
 }
